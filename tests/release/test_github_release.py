@@ -47,10 +47,16 @@ class GitHubReleaseTests(unittest.TestCase):
 
     def test_rejects_changed_asset_and_different_commit(self):
         with self.assertRaisesRegex(ValueError, "not a stable build"):
-            RELEASE["collect_assets"](self.root, "b" * 40)
+            RELEASE["collect_assets"](self.root, "b" * 40, "0.2.0")
         (self.root / "web/web.html").write_bytes(b"wrong")
         with self.assertRaisesRegex(ValueError, "checksum or size"):
-            RELEASE["collect_assets"](self.root, COMMIT)
+            RELEASE["collect_assets"](self.root, COMMIT, "0.2.0")
+
+    def test_rejects_release_tag_with_different_package_version(self):
+        output = self.root / "output"
+        with self.assertRaisesRegex(ValueError, "built for 0.2.0, expected 0.2.1"):
+            RELEASE["stage"](self.root, output, COMMIT, REPOSITORY, "v0.2.1")
+        self.assertFalse(output.exists())
 
     def test_public_feed_defaults_and_private_configuration_is_preserved(self):
         with patch("kms_update.firmware.default_bundle", return_value=self.root / "firmware"):

@@ -46,7 +46,7 @@ python -m venv .venv
 
 Use the setup component and product for Firmware Setup.
 Stress Toolkit packaging runs on Linux with the linux dependency lock and stress component and product.
-The applications and firmware are independently versioned.
+Local and validation builds use the component versions checked in under `versions/`.
 The frozen application is written under build/release/app.
 
 ## Validation
@@ -57,15 +57,19 @@ Source license information is in [LICENSE](../LICENSE) and [third-party notices]
 
 ## Publish a GitHub release
 
-Run the Build and test workflow on main with a release tag such as v0.2.0.
+In GitHub Actions, select **Build and test → Run workflow** on `main`.
+**Publish** is selected by default. Leave **Release tag** blank to advance the
+highest `vMAJOR.MINOR.PATCH` tag by one patch. The release version is at least as
+high as every checked-in component version. Clear **Publish** for a validation-only run.
 
 ~~~powershell
-gh workflow run build.yml --ref main -f release_tag=v0.2.0
+gh workflow run build.yml --ref main -f publish=true
 ~~~
 
-A blank release tag runs validation without publishing. The workflow uses the
-component versions in versions/, verifies every asset against its build
-manifest, and publishes the verified draft on [GitHub Releases](https://github.com/RealPlasticCheese/KMSwitcher/releases).
+To choose a major or minor version, enter the desired tag in **Release tag**.
+The workflow uses the resolved version for the published installers and firmware
+bundles, verifies every asset against its build manifest, and publishes the
+verified draft on [GitHub Releases](https://github.com/RealPlasticCheese/KMSwitcher/releases).
 Each release includes SHA256SUMS.txt and the index used by Firmware Setup and the
 Stress Toolkit. Windows packages are built without signing credentials.
 
