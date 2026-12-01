@@ -126,6 +126,7 @@ jobs:
       KMS_GITHUB_RELEASE_TAG: ${{ needs.release_version.outputs.tag }}
       PRODUCT: ${{ matrix.product }}
       APP_DIRECTORY: ${{ matrix.app }}
+      UBUNTU_MIRROR: http://azure.archive.ubuntu.com/ubuntu
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -134,7 +135,8 @@ jobs:
       - name: Build on Ubuntu 22.04 and test packages
         run: |
           docker build -f packaging/linux/Dockerfile.build -t kmswitcher-build \
-            --build-arg BUILD_UID="$(id -u)" --build-arg BUILD_GID="$(id -g)" .
+            --build-arg BUILD_UID="$(id -u)" --build-arg BUILD_GID="$(id -g)" \
+            --build-arg UBUNTU_MIRROR="$UBUNTU_MIRROR" .
           docker run --rm -i --user "$(id -u):$(id -g)" -e HOME=/tmp -e USER="$(id -un)" \
             -e PRODUCT -e APP_DIRECTORY -e KMS_GITHUB_RELEASE_TAG \
             -e GITHUB_REF -e GITHUB_EVENT_NAME -e GITHUB_RUN_NUMBER \
@@ -174,9 +176,12 @@ jobs:
       - name: Test DEB and portable installation on Ubuntu and Debian
         run: |
           for image in ubuntu:22.04 debian:13; do
-            docker run --rm -e PRODUCT -v "$PWD:/src:ro" -w /src "$image" sh -ec '
-              apt-get update -qq
-              DEBIAN_FRONTEND=noninteractive apt-get install -y python3 xvfb xauth
+            docker run --rm -e PRODUCT -e UBUNTU_MIRROR -v "$PWD:/src:ro" -w /src "$image" sh -ec '
+              if grep -q "^ID=ubuntu$" /etc/os-release; then
+                sed -i -E "s@http://(archive|security)\.ubuntu\.com/ubuntu@$UBUNTU_MIRROR@g" /etc/apt/sources.list
+              fi
+              apt-get -o Acquire::Retries=3 update --error-on=any -qq
+              DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y python3 xvfb xauth
               if [ "$PRODUCT" = companion ]; then
                 xvfb-run -a sh scripts/test-linux-installer.sh deb /src/build/release/installers
               else
