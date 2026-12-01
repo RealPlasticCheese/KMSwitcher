@@ -23,6 +23,8 @@ def check(app):
     product = identity.get("product", "companion")
     if (app / "firmware").exists() or (app / "KMSwitcher.html").exists():
         raise ValueError("Applications must not embed firmware or the web console")
+    if os.name != "nt" and any((app / "_internal").glob("libfontconfig.so*")):
+        raise ValueError("Linux applications must use the distribution's Fontconfig library")
     if product != "companion":
         check_maintenance(app, identity, product)
         return
@@ -62,6 +64,15 @@ def check(app):
         desktop = json.loads(subprocess.check_output([str(executable), "--json", "desktop"], text=True, timeout=30))
         if not desktop["screens"]:
             raise ValueError("Packaged X11 backend did not discover a monitor")
+    if os.name != "nt":
+        helper = app / "_internal/kms_companion/kms-wayland-cursor"
+        refused = subprocess.run([str(helper)], capture_output=True, text=True, timeout=5)
+        if refused.returncode != 2 or "Usage:" not in refused.stderr:
+            raise ValueError("Packaged Wayland cursor helper could not load the system PipeWire runtime")
+        environment = dict(os.environ, XDG_SESSION_TYPE="wayland")
+        desktop = json.loads(subprocess.check_output([str(executable), "--json", "desktop"], env=environment, text=True, timeout=30))
+        if desktop["ready"] or desktop["pointer"] is not None or "Wayland" not in desktop["backend"]:
+            raise ValueError("Packaged Wayland backend did not start in the permission-required state")
     print("PASS: packaged CLI, release identity, HID discovery and companion UI without embedded firmware")
 
 

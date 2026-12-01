@@ -7,6 +7,7 @@ build/
 **/managed_components/
 /web/dist/
 /linux/dist/
+/companion/kms_companion/kms-wayland-cursor
 
 # Local Git worktrees
 .worktrees/

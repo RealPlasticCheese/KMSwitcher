@@ -103,7 +103,8 @@ jobs:
           persist-credentials: false
       - name: Build on Ubuntu 22.04 and test packages
         run: |
-          docker build -f packaging/linux/Dockerfile.build -t kmswitcher-build .
+          docker build -f packaging/linux/Dockerfile.build -t kmswitcher-build \
+            --build-arg BUILD_UID="$(id -u)" --build-arg BUILD_GID="$(id -g)" .
           docker run --rm -i --user "$(id -u):$(id -g)" -e HOME=/tmp -e USER="$(id -un)" \
             -e PRODUCT -e APP_DIRECTORY -e KMS_GITHUB_RELEASE_TAG \
             -e GITHUB_REF -e GITHUB_EVENT_NAME -e GITHUB_RUN_NUMBER \
@@ -140,25 +141,32 @@ jobs:
             python scripts/component-artifact.py build/release/esptool-source
           fi
           BUILD
-      - name: Test DEB and portable installation
+      - name: Test DEB and portable installation on Ubuntu and Debian
         run: |
-          docker run --rm -e PRODUCT -v "$PWD:/src:ro" -w /src ubuntu:22.04 sh -ec '
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y python3 xvfb xauth
-            if [ "$PRODUCT" = companion ]; then
-              xvfb-run -a sh scripts/test-linux-installer.sh deb /src/build/release/installers
-            else
-              xvfb-run -a sh scripts/test-tools-installer.sh deb /src/build/release/installers "$PRODUCT"
-            fi
-          '
-      - name: Test RPM and portable installation
+          for image in ubuntu:22.04 debian:13; do
+            docker run --rm -e PRODUCT -v "$PWD:/src:ro" -w /src "$image" sh -ec '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y python3 xvfb xauth
+              if [ "$PRODUCT" = companion ]; then
+                xvfb-run -a sh scripts/test-linux-installer.sh deb /src/build/release/installers
+              else
+                xvfb-run -a sh scripts/test-tools-installer.sh deb /src/build/release/installers "$PRODUCT"
+              fi
+            '
+          done
+      - name: Test RPM and portable installation on Fedora 45
         run: |
-          docker run --rm -e PRODUCT -v "$PWD:/src:ro" -w /src fedora:43 sh -ec '
-            dnf install -y python3 xorg-x11-server-Xvfb xorg-x11-xauth
-            if [ "$PRODUCT" = companion ]; then
-              xvfb-run -a sh scripts/test-linux-installer.sh rpm /src/build/release/installers
-            else
+          docker run --rm -e PRODUCT -v "$PWD:/src:ro" -w /src fedora:45 sh -ec '
+            if [ "$PRODUCT" = stress ]; then
+              dnf install -y python3 xorg-x11-server-Xvfb xorg-x11-xauth
               xvfb-run -a sh scripts/test-tools-installer.sh rpm /src/build/release/installers "$PRODUCT"
+            else
+              dnf install -y --setopt=install_weak_deps=False python3 weston
+              if [ "$PRODUCT" = companion ]; then
+                sh scripts/test-under-wayland.sh sh scripts/test-linux-installer.sh rpm /src/build/release/installers
+              else
+                sh scripts/test-under-wayland.sh sh scripts/test-tools-installer.sh rpm /src/build/release/installers "$PRODUCT"
+              fi
             fi
           '
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

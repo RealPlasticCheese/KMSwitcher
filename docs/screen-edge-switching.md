@@ -102,8 +102,8 @@ Setup application; the companion no longer has a Set up / update devices message
 In **Settings → General**, **Park pointer after an edge switch** applies only to the
 current computer and is saved automatically. Choose **Bottom right** (the default),
 **Bottom left**, **Top right**, **Top left**, **Top centre**, **Bottom centre**,
-**Left centre**, **Right centre**, or **Disabled**. It works on Windows and Linux X11; the existing
-Wayland limitation still applies. Update the companion and S3 controller firmware
+**Left centre**, **Right centre**, or **Disabled**. Pointer parking works on
+Windows and Linux X11. Update the companion and S3 controller firmware
 together for edge-only parking. Older controllers do not provide the required
 handoff receipt, so the updated companion leaves the pointer in place with them;
 existing switching remains available. No S2 firmware update is needed for parking.
@@ -249,11 +249,12 @@ to stderr. `desktop` is a read-only backend/monitor/pointer diagnostic.
 - Linux X11: libX11 for cursor access, XRandR for monitor rectangles, and logind
   session active/locked hints plus desktop screensaver state for readiness. Mint 22.1 Cinnamon/X11 is the
   reference machine. The helper runs as the ordinary desktop user.
-- Linux Wayland: detected explicitly. The v1 helper reports automatic switching
-  unavailable and retains CLI configuration. It does not fall back to XWayland
-  pointer coordinates, which cannot establish the full Wayland desktop boundary.
-  A future backend needs compositor-supported InputCapture and pointer-placement
-  portals. Universal Wayland support is not claimed by this implementation.
+- Linux Wayland: an **experimental, opt-in** portal backend is available through
+  **Set up Wayland switching** or `kmswitcher wayland setup`. It requires input
+  capture, pointer control, and screen streams with cursor metadata. Unsupported
+  desktops remain unavailable for automatic switching; CLI configuration and
+  manual switching remain available. It never falls back to XWayland coordinates.
+  See [Wayland setup, requirements and validation limits](wayland.md).
 
 No custom kernel driver is installed. App-free operation is reserved for a
 future absolute-pointer backend. Geometry, station placement and routing are

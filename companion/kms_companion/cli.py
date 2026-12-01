@@ -57,6 +57,8 @@ def parser():
     sub.add_parser("build-info", help="Show application version and source identity")
     sub.add_parser("devices", help="List desktop-capable USB receivers")
     sub.add_parser("desktop", help="Read local desktop geometry without changing pointer position")
+    wayland = sub.add_parser("wayland", help="Check or set up experimental Wayland switching")
+    wayland.add_argument("action", choices=("check", "setup"))
     sub.add_parser("peers", help="Show station availability and current screens")
     auto = sub.add_parser("auto", help="Enable/disable automatic switching on this computer")
     auto.add_argument("state", choices=("enable", "disable"))
@@ -170,7 +172,25 @@ def execute(args):
     if args.command == "desktop":
         from .desktop import create_desktop
         desktop = create_desktop()
+        if hasattr(desktop, "setup"):
+            return {"backend": desktop.name, "ready": desktop.ready(), "reason": desktop.reason,
+                    "screens": [r.as_dict() for r in desktop.screens()], "pointer": None}
         return {"backend": desktop.name, "ready": desktop.ready(), "screens": [r.as_dict() for r in desktop.screens()], "pointer": desktop.pointer()}
+    if args.command == "wayland":
+        if args.action == "setup":
+            ensure_helper()
+            return ipc.call("desktop-setup")
+        import asyncio
+        from .wayland import WaylandDesktop
+        from .wayland_portal import WaylandPortal
+        async def check():
+            portal = WaylandPortal(WaylandDesktop())
+            try:
+                properties, missing = await portal.probe()
+                return {"experimental": True, "portals": properties, "missing": missing}
+            finally:
+                await portal.close()
+        return asyncio.run(check())
     if args.command == "startup":
         return startup(args.state == "enable")
     if args.command == "status":

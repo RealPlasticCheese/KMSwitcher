@@ -19,8 +19,9 @@ keyboards, mice, and wireless HID receivers feed the same active computer throug
 See [the agreed requirements and design notes](docs/requirements.md).
 
 The [desktop companion and screen-edge switching](docs/screen-edge-switching.md)
-adds station layout configuration, Windows/Linux X11 helpers, tray controls and
-a scriptable CLI through any upgraded S2 receiver. Physical deployment and
+adds station layout configuration, tray controls and a scriptable CLI through
+any upgraded S2 receiver. Automatic switching supports Windows and Linux X11,
+with an [experimental Wayland backend](docs/wayland.md). Physical deployment and
 three-station handoff validation remain separate from software tests.
 
 [Clipboard sharing](docs/clipboard-sharing.md) sends text, formatted text, images,

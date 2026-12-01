@@ -5,7 +5,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from kms_companion.desktop import X11Desktop, _system_environment
+from kms_companion.desktop import LinuxSession, X11Desktop, _system_environment
 
 
 class DesktopEnvironmentTests(unittest.TestCase):
@@ -36,7 +36,7 @@ class DesktopEnvironmentTests(unittest.TestCase):
 class X11ReadinessTests(unittest.TestCase):
     def setUp(self):
         self.desktop = X11Desktop.__new__(X11Desktop)
-        self.desktop.lock_checked, self.desktop.unlocked = 0, False
+        self.desktop.session = LinuxSession()
         self.environment = dict(DISPLAY=":0", XDG_SESSION_ID="c2", XDG_CURRENT_DESKTOP="X-Cinnamon",
                                 LD_LIBRARY_PATH="/app/_internal", LD_LIBRARY_PATH_ORIG="/app/_internal")
         patches = (patch.dict(os.environ, self.environment, clear=True),
@@ -62,7 +62,7 @@ class X11ReadinessTests(unittest.TestCase):
     def test_locked_or_inactive_session_is_not_ready(self):
         for info in ("Active=yes\nLockedHint=yes\n", "Active=no\nLockedHint=no\n"):
             with self.subTest(info=info), patch("kms_companion.desktop.subprocess.check_output", return_value=info) as output:
-                self.desktop.lock_checked = 0
+                self.desktop.session.lock_checked = 0
                 self.assertFalse(self.desktop.ready())
                 output.assert_called_once()
 
