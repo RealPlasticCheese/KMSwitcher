@@ -34,7 +34,8 @@ static void process(void *data)
             buffer->buffer, SPA_META_Header, sizeof(struct spa_meta_header));
         if (cursor && reader->format.size.width && reader->format.size.height) {
             /* Normalized stream coordinates also handle fractional desktop scaling. */
-            if (header && header->pts >= 0 && spa_meta_cursor_is_valid(cursor) && cursor->position.x >= 0 && cursor->position.y >= 0)
+            if (header && !(header->flags & SPA_META_HEADER_FLAG_CORRUPTED) && header->pts >= 0
+                && spa_meta_cursor_is_valid(cursor) && cursor->position.x >= 0 && cursor->position.y >= 0)
                 printf("{\"x\":%.9f,\"y\":%.9f,\"time\":%.9f}\n",
                     (double)cursor->position.x / reader->format.size.width,
                     (double)cursor->position.y / reader->format.size.height, (double)header->pts / 1000000000.0);

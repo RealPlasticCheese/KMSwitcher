@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import secrets
+import tempfile
 import time
 
 from .desktop import _system_environment
@@ -182,10 +183,14 @@ class WaylandPortal:
         else:
             self.tokens.pop(name, None)
         self.token_file.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.token_file.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.tokens), encoding="utf-8")
-        temporary.chmod(0o600)
-        temporary.replace(self.token_file)
+        fd, name = tempfile.mkstemp(dir=self.token_file.parent, prefix=".wayland-permissions-")
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(self.tokens, stream)
+            temporary.replace(self.token_file)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def restore_options(self, name):
         options = self.variants(persist_mode=("u", 2))

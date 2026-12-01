@@ -171,6 +171,7 @@ class PortalTests(unittest.IsolatedAsyncioTestCase):
     async def test_restore_tokens_are_rotated_and_not_saved_when_portal_declines_persistence(self):
         self.portal.save_token("remote", {"restore_token": "one"})
         self.portal.save_token("remote", {"restore_token": "two"})
+        self.assertEqual(self.portal.token_file.stat().st_mode & 0o777, 0o600)
         self.assertIn('"two"', Path(self.portal.token_file).read_text())
         self.assertNotIn('"one"', Path(self.portal.token_file).read_text())
         self.portal.save_token("remote", {})
