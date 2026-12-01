@@ -73,6 +73,16 @@ class ReleaseTests(unittest.TestCase):
         stable = identity("1.2.3", "refs/tags/v1.2.3", "90001", "abc")
         self.assertLess(Version(preview["python_version"]), Version(stable["python_version"]))
 
+    def test_github_release_selects_next_patch_or_higher_component_version(self):
+        next_tag = script("release-version").next_github_tag
+        self.assertEqual(next_tag(["0.2.0"], ["v0.2.9", "v0.2.10", "v1.0.0-rc.1"]), "v0.2.11")
+        self.assertEqual(next_tag(["0.2.0", "0.3.0"], ["v0.2.0"]), "v0.3.0")
+        self.assertEqual(next_tag(["0.2.0"], ["companion/v0.2.0"]), "v0.2.0")
+        self.assertEqual(next_tag(["0.2.0"], ["v0.2.0"], "v1.0.0"), "v1.0.0")
+        for requested in ("0.3.0", "v0.2.0", "v0.2.1"):
+            with self.subTest(requested=requested), self.assertRaises(ValueError):
+                next_tag(["0.2.2"], ["v0.2.0"], requested)
+
     def test_stable_release_rejects_unmerged_and_dirty_git_checkouts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

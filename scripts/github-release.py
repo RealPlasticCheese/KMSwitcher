@@ -28,7 +28,7 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def collect_assets(artifacts, commit):
+def collect_assets(artifacts, commit, version):
     assets = {}
     firmware = []
     for name, extensions in ARTIFACTS.items():
@@ -36,6 +36,8 @@ def collect_assets(artifacts, commit):
         manifest = read_json(directory / "component.json")
         if manifest.get("commit") != commit or manifest.get("stable") is not True:
             raise ValueError(f"{name} is not a stable build of {commit}")
+        if manifest.get("version") != version:
+            raise ValueError(f"{name} was built for {manifest.get('version')}, expected {version}")
         files = sorted(path for path in directory.iterdir() if path.is_file() and path.suffix in extensions)
         if Counter(path.suffix for path in files) != extensions:
             raise ValueError(f"{name} has incomplete or extra release assets")
@@ -65,7 +67,7 @@ def stage(artifacts, output, commit, repo, tag):
         raise ValueError("Invalid GitHub repository")
     if not re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag):
         raise ValueError("Use a vMAJOR.MINOR.PATCH release tag")
-    assets, firmware = collect_assets(artifacts, commit)
+    assets, firmware = collect_assets(artifacts, commit, tag[1:])
     output.mkdir(parents=True, exist_ok=False)
     for name, source in assets.items():
         shutil.copy2(source, output / name)

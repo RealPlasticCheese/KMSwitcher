@@ -7,8 +7,12 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      publish:
+        description: Publish a GitHub release after a successful build on main
+        type: boolean
+        default: true
       release_tag:
-        description: Leave blank to validate, or enter vMAJOR.MINOR.PATCH to publish from main
+        description: Optional release tag (vMAJOR.MINOR.PATCH). Leave blank for the next patch version.
         type: string
         default: ''
 
@@ -16,17 +20,40 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}-${{ inputs.release_tag || 'validation' }}
+  group: build-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'release' || 'validation' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  KMS_GITHUB_RELEASE_TAG: ${{ inputs.release_tag || '' }}
   PYTHONUTF8: '1'
   QT_QPA_PLATFORM: offscreen
 
 jobs:
+  release_version:
+    name: Resolve release version
+    runs-on: ubuntu-24.04
+    env:
+      PUBLISH_RELEASE: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish }}
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: env.PUBLISH_RELEASE == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Choose release tag
+        id: resolve
+        if: env.PUBLISH_RELEASE == 'true'
+        env:
+          REQUESTED_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          tag=$(python3 scripts/release-version.py --next-github-tag="$REQUESTED_RELEASE_TAG")
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          printf 'Release tag: `%s`\n' "$tag" >> "$GITHUB_STEP_SUMMARY"
+
   windows:
     name: Windows (${{ matrix.product }})
+    needs: release_version
     runs-on: windows-2022
     timeout-minutes: 40
     strategy:
@@ -38,6 +65,7 @@ jobs:
           - product: setup
             app: kmswitcher-setup
     env:
+      KMS_GITHUB_RELEASE_TAG: ${{ needs.release_version.outputs.tag }}
       PRODUCT: ${{ matrix.product }}
       APP_DIRECTORY: ${{ matrix.app }}
     steps:
@@ -81,6 +109,7 @@ jobs:
 
   linux:
     name: Linux (${{ matrix.product }})
+    needs: release_version
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -94,8 +123,10 @@ jobs:
           - product: stress
             app: kmswitcher-stress
     env:
+      KMS_GITHUB_RELEASE_TAG: ${{ needs.release_version.outputs.tag }}
       PRODUCT: ${{ matrix.product }}
       APP_DIRECTORY: ${{ matrix.app }}
+      UBUNTU_MIRROR: http://azure.archive.ubuntu.com/ubuntu
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -104,7 +135,8 @@ jobs:
       - name: Build on Ubuntu 22.04 and test packages
         run: |
           docker build -f packaging/linux/Dockerfile.build -t kmswitcher-build \
-            --build-arg BUILD_UID="$(id -u)" --build-arg BUILD_GID="$(id -g)" .
+            --build-arg BUILD_UID="$(id -u)" --build-arg BUILD_GID="$(id -g)" \
+            --build-arg UBUNTU_MIRROR="$UBUNTU_MIRROR" .
           docker run --rm -i --user "$(id -u):$(id -g)" -e HOME=/tmp -e USER="$(id -un)" \
             -e PRODUCT -e APP_DIRECTORY -e KMS_GITHUB_RELEASE_TAG \
             -e GITHUB_REF -e GITHUB_EVENT_NAME -e GITHUB_RUN_NUMBER \
@@ -144,9 +176,12 @@ jobs:
       - name: Test DEB and portable installation on Ubuntu and Debian
         run: |
           for image in ubuntu:22.04 debian:13; do
-            docker run --rm -e PRODUCT -v "$PWD:/src:ro" -w /src "$image" sh -ec '
-              apt-get update -qq
-              DEBIAN_FRONTEND=noninteractive apt-get install -y python3 xvfb xauth
+            docker run --rm -e PRODUCT -e UBUNTU_MIRROR -v "$PWD:/src:ro" -w /src "$image" sh -ec '
+              if grep -q "^ID=ubuntu$" /etc/os-release; then
+                sed -i -E "s@http://(archive|security)\.ubuntu\.com/ubuntu@$UBUNTU_MIRROR@g" /etc/apt/sources.list
+              fi
+              apt-get -o Acquire::Retries=3 update --error-on=any -qq
+              DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y python3 xvfb xauth
               if [ "$PRODUCT" = companion ]; then
                 xvfb-run -a sh scripts/test-linux-installer.sh deb /src/build/release/installers
               else
@@ -183,8 +218,11 @@ jobs:
 
   firmware:
     name: Firmware and native tests
+    needs: release_version
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      KMS_GITHUB_RELEASE_TAG: ${{ needs.release_version.outputs.tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -242,8 +280,11 @@ jobs:
 
   web:
     name: Engineering Console
+    needs: release_version
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      KMS_GITHUB_RELEASE_TAG: ${{ needs.release_version.outputs.tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -285,8 +326,10 @@ jobs:
     name: Publish GitHub release
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    needs: required
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != ''
+    needs: [required, release_version]
+    if: needs.release_version.outputs.tag != ''
+    env:
+      KMS_GITHUB_RELEASE_TAG: ${{ needs.release_version.outputs.tag }}
     permissions:
       actions: read
       contents: write
@@ -302,6 +345,7 @@ jobs:
           python3 scripts/github-release.py build/release-input build/github-release \
             --commit "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --tag "$KMS_GITHUB_RELEASE_TAG"
       - name: Upload draft assets and publish
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -323,7 +367,20 @@ jobs:
           The Windows installers are unsigned. See the installation guide for setup.
           KMSwitcher is developed by [Frank Tzanabetis](https://plasticcheese.com/).
           NOTES
-          gh release create "$KMS_GITHUB_RELEASE_TAG" build/github-release/* \
-            --target "$GITHUB_SHA" --title "KMSwitcher $KMS_GITHUB_RELEASE_TAG" \
-            --notes-file build/github-release-notes.md --draft
+          marker="<!-- KMSwitcher build $GITHUB_SHA -->"
+          printf '\n%s\n' "$marker" >> build/github-release-notes.md
+          drafts=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -c --arg tag "$KMS_GITHUB_RELEASE_TAG" '[.[][] | select(.draft and .tag_name == $tag)]')
+          if [[ "$drafts" == '[]' ]]; then
+            gh release create "$KMS_GITHUB_RELEASE_TAG" build/github-release/* \
+              --target "$GITHUB_SHA" --title "KMSwitcher $KMS_GITHUB_RELEASE_TAG" \
+              --notes-file build/github-release-notes.md --draft
+          elif jq -e --arg sha "$GITHUB_SHA" --arg marker "$marker" \
+            'length == 1 and .[0].target_commitish == $sha and (.[0].body // "" | contains($marker))' \
+            <<< "$drafts" > /dev/null; then
+            gh release upload "$KMS_GITHUB_RELEASE_TAG" build/github-release/* --clobber
+          else
+            echo 'A different draft already uses this release tag.'
+            exit 1
+          fi
           gh release edit "$KMS_GITHUB_RELEASE_TAG" --draft=false --latest

@@ -212,10 +212,9 @@ kmswitcher startup enable
 `--bundle PATH` for an extracted release firmware folder. Progress goes to
 stderr; the final result is JSON on stdout. Errors return a nonzero exit code.
 
-## Independent firmware and application versions
+## Firmware and application updates
 
-Companion, Firmware Setup, Web Console and firmware versions advance independently.
-A new firmware ZIP does not require reinstalling applications. The ZIP always
+You can update the firmware and applications separately. The firmware ZIP always
 contains a matched S3 controller/S2 receiver pair, including the receiver cache
 written to the controller. Never assemble a bundle by mixing builds.
 
