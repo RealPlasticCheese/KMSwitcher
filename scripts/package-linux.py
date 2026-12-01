@@ -68,7 +68,8 @@ def package(app, identity, output):
     control = payload / "DEBIAN"; control.mkdir()
     (control / "control").write_text(f"Package: kmswitcher\nVersion: {identity['deb_version']}\nArchitecture: amd64\n"
         "Maintainer: Frank Tzanabetis\nHomepage: https://plasticcheese.com/\nSection: utils\nPriority: optional\n"
-        f"Depends: {', '.join(DEB_DEPENDENCIES)}\n"
+        f"Depends: {', '.join((*DEB_DEPENDENCIES, 'libpipewire-0.3-0'))}\n"
+        "Suggests: libei1, xdg-desktop-portal\n"
         "Description: KMSwitcher Companion\n"
         " Includes GUI, tray and command-line tools for desktop switching.\n")
     executable(control / "preinst", stop + cleanup)
@@ -84,7 +85,7 @@ def package(app, identity, output):
     spec = top / "SPECS/kmswitcher.spec"
     spec.write_text(f"Name: kmswitcher\nVersion: {identity['rpm_version']}\nRelease: {identity['rpm_release']}\n"
         "Summary: KMSwitcher Companion\nLicense: MIT and bundled third-party licenses\nURL: https://plasticcheese.com/\nPackager: Frank Tzanabetis\nBuildArch: x86_64\n"
-        f"AutoReqProv: no\nRequires: {', '.join(RPM_DEPENDENCIES)}\n"
+        f"AutoReqProv: no\nRequires: {', '.join((*RPM_DEPENDENCIES, 'pipewire-libs', 'libei'))}\n"
         "%description\nDesktop layout, tray and command-line tools.\n"
         "%install\nmkdir -p %{buildroot}\ncp -a " + str(payload) + "/. %{buildroot}/\n"
         "%pre\n" + stop.replace("#!/bin/sh\n", "") + cleanup + "\n%preun\n" + stop.replace("#!/bin/sh\n", "") +
@@ -109,6 +110,6 @@ if __name__ == "__main__":
                         help="Print the Debian desktop libraries used by the Linux build container")
     args = parser.parse_args()
     if args.print_build_dependencies:
-        print(" ".join(item.split()[0] for item in DEB_DEPENDENCIES))
+        print(" ".join(item.split()[0] for item in DEB_DEPENDENCIES) + " libpipewire-0.3-dev pkg-config")
         raise SystemExit()
     package(args.app.resolve(), json.loads(args.identity.read_text()), args.output.resolve())

@@ -200,6 +200,34 @@ class AgentTests(unittest.TestCase):
         self.agent.receiver.commands.clear()
         self.time.return_value = 12; self.agent.step()
         self.assertEqual(self.agent.receiver.commands, [])
+    def test_wayland_edge_events_use_routed_motion_and_release_capture_after_crossing(self):
+        class EventDesktop(FakeDesktop):
+            def __init__(self):
+                super().__init__()
+                self.released = False
+            def pointer(self): raise AssertionError("Wayland must not query the global pointer")
+            def poll_crossing(self, motion, corner): return 1, self.point
+            def set_capture(self, enabled, corner=8): pass
+            def release(self): self.released = True
+        self.agent.desktop = EventDesktop()
+        self.push(11); self.push(11.2)
+        self.assertEqual(self.agent.receiver.commands[-1][0], Op.CROSS)
+        self.assertTrue(self.agent.desktop.released)
+    def test_empty_wayland_geometry_does_not_upload_an_invalid_monitor_list(self):
+        self.agent.desktop.set_capture = lambda enabled, corner=8: None
+        self.agent.desktop.reason = "Wayland permission session ended"
+        self.agent.desktop.rects = []
+        self.agent.desktop.is_ready = False
+        self.agent.next_screens = 0
+        self.agent.step()
+        self.assertEqual(self.agent.screens, [])
+        self.assertNotEqual(self.agent.receiver.geometries[-1][0], [])
+        self.assertEqual(self.agent.receiver.heartbeats[-1], (True, False))
+    def test_unconfirmed_arrival_sends_failure_to_the_controller(self):
+        self.agent.desktop.place = lambda x, y: False
+        self.agent.receiver.s.update(event=123, event_x=2, event_y=50, event_geometry=self.agent.geometry_version)
+        self.agent.step()
+        self.assertEqual(self.agent.receiver.commands[-1], (Op.READY, words(123, 1)))
     def test_held_keys_disabled_inactive_and_locked_never_switch(self):
         for state in ({"held": True}, {"active": False}):
             self.agent.receiver.s.update(state); self.push(12); self.push(13)

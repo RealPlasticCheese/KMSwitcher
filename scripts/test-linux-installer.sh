@@ -3,8 +3,8 @@
 set -eu
 format=$1
 directory=$2
-export QT_QPA_PLATFORM=xcb
-export XDG_SESSION_TYPE=x11
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}"
 export XDG_CONFIG_HOME=/tmp/kmswitcher-installer-smoke
 mkdir -p "$XDG_CONFIG_HOME/KMSwitcher"
 printf '%s' '{"enabled":false,"installer_test":"preserve"}' > "$XDG_CONFIG_HOME/KMSwitcher/preferences.json"

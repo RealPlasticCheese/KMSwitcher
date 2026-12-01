@@ -1,0 +1,394 @@
+"""XDG portal sessions and verified cursor arrival for the experimental backend."""
+import asyncio
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import time
+
+from .desktop import _system_environment
+from .geometry import Rect
+from .wayland import pointer_barriers
+
+DESTINATION = "org.freedesktop.portal.Desktop"
+PATH = "/org/freedesktop/portal/desktop"
+PREFIX = "org.freedesktop.portal."
+
+
+class PortalError(RuntimeError):
+    def __init__(self, name, message):
+        self.name = name
+        super().__init__(message)
+
+
+def unpack(value):
+    if hasattr(value, "signature") and hasattr(value, "value"):
+        return unpack(value.value)
+    if isinstance(value, dict):
+        return {key: unpack(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [unpack(item) for item in value]
+    return value
+
+
+class PortalConnection:
+    def __init__(self, signal):
+        from dbus_next import Message, MessageType, Variant
+        self.Message, self.MessageType, self.Variant = Message, MessageType, Variant
+        self.signal = signal
+        self.bus = None
+        self.owner = None
+        self.pending = {}
+
+    async def connect(self):
+        from dbus_next.aio import MessageBus
+        self.bus = await MessageBus(negotiate_unix_fd=True).connect()
+        reply = await self.bus.call(self.Message(destination="org.freedesktop.DBus", path="/org/freedesktop/DBus",
+            interface="org.freedesktop.DBus", member="GetNameOwner", signature="s", body=[DESTINATION]))
+        if reply.message_type == self.MessageType.ERROR:
+            # Activate the portal through a read-only property request, then resolve its owner.
+            await self.call("org.freedesktop.DBus.Introspectable", "Introspect")
+            reply = await self.bus.call(self.Message(destination="org.freedesktop.DBus", path="/org/freedesktop/DBus",
+                interface="org.freedesktop.DBus", member="GetNameOwner", signature="s", body=[DESTINATION]))
+        if reply.message_type == self.MessageType.ERROR:
+            raise RuntimeError("The desktop portal is unavailable")
+        self.owner = reply.body[0]
+        self.bus.add_message_handler(self._message)
+        await self.bus.call(self.Message(destination="org.freedesktop.DBus", path="/org/freedesktop/DBus",
+            interface="org.freedesktop.DBus", member="AddMatch", signature="s",
+            body=[f"type='signal',sender='{self.owner}'"]))
+        await self.bus.call(self.Message(destination="org.freedesktop.DBus", path="/org/freedesktop/DBus",
+            interface="org.freedesktop.DBus", member="AddMatch", signature="s",
+            body=[f"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{DESTINATION}'"]))
+
+    def _message(self, message):
+        if (message.message_type == self.MessageType.SIGNAL and message.sender == "org.freedesktop.DBus"
+                and message.interface == "org.freedesktop.DBus" and message.member == "NameOwnerChanged"
+                and message.body[0] == DESTINATION and message.body[1] == self.owner):
+            self.signal(PATH, PREFIX + "Session", "OwnerLost", [])
+            return
+        if message.message_type != self.MessageType.SIGNAL or message.sender != self.owner:
+            return
+        if message.interface == PREFIX + "Request" and message.member == "Response":
+            future = self.pending.get(message.path)
+            if future and not future.done():
+                future.set_result(unpack(message.body))
+        else:
+            self.signal(message.path, message.interface, message.member, unpack(message.body))
+
+    async def call(self, interface, member, signature="", body=None, path=PATH):
+        reply = await asyncio.wait_for(self.bus.call(self.Message(destination=self.owner or DESTINATION,
+            path=path, interface=interface, member=member, signature=signature, body=body or [])), 2)
+        if reply.message_type == self.MessageType.ERROR:
+            raise PortalError(reply.error_name, f"Wayland {member}: {reply.error_name}: {' '.join(map(str, reply.body))}")
+        return reply
+
+    async def request(self, interface, member, signature, body, timeout=120):
+        token = "kms" + secrets.token_hex(12)
+        next(item for item in body if isinstance(item, dict))["handle_token"] = self.Variant("s", token)
+        sender = self.bus.unique_name.lstrip(":").replace(".", "_")
+        path = f"{PATH}/request/{sender}/{token}"
+        future = asyncio.get_running_loop().create_future()
+        self.pending[path] = future
+        try:
+            reply = await self.call(PREFIX + interface, member, signature, body)
+            if reply.body != [path]:
+                raise RuntimeError("The portal returned an unexpected request handle")
+            response, results = await asyncio.wait_for(future, timeout)
+            if response:
+                raise RuntimeError("Wayland permission was denied or setup was cancelled")
+            return results
+        finally:
+            self.pending.pop(path, None)
+            if not future.done() or future.cancelled():
+                try:
+                    await self.call(PREFIX + "Request", "Close", path=path)
+                except (RuntimeError, OSError, asyncio.TimeoutError):
+                    pass
+
+    async def properties(self, interface):
+        try:
+            reply = await self.call("org.freedesktop.DBus.Properties", "GetAll", "s", [PREFIX + interface])
+        except PortalError as error:
+            if error.name in ("org.freedesktop.DBus.Error.InvalidArgs", "org.freedesktop.DBus.Error.UnknownInterface"):
+                return {}
+            raise
+        return unpack(reply.body[0])
+
+    def close(self):
+        for future in self.pending.values():
+            if not future.done():
+                future.cancel()
+        if self.bus:
+            self.bus.disconnect()
+
+
+class WaylandPortal:
+    def __init__(self, desktop):
+        self.desktop = desktop
+        self.connection = PortalConnection(self.signal)
+        self.sessions = []
+        self.remote = self.capture = None
+        self.activation = None
+        self.transport = None
+        self.processes = []
+        self.readers = []
+        self.streams = []
+        self.cursor = {}
+        self.streaming = set()
+        self.cursor_changed = asyncio.Event()
+        self.guard = asyncio.Lock()
+        self.armed = False
+        self.barrier_corner = None
+        self.zone_set = None
+        self.tokens = {}
+        self.closing = False
+        self.failure = None
+        from .agent import config_directory
+        self.token_file = Path(desktop.directory or config_directory()) / "wayland-permissions.json"
+        try:
+            self.tokens = json.loads(self.token_file.read_text(encoding="utf-8"))
+            if not isinstance(self.tokens, dict):
+                self.tokens = {}
+        except (OSError, ValueError):
+            pass
+
+    def variants(self, **values):
+        return {key: self.connection.Variant(signature, value) for key, (signature, value) in values.items()}
+
+    def fail(self, reason):
+        if not self.closing:
+            self.failure = reason
+            self.desktop.failed(reason)
+
+    async def probe(self):
+        await self.connection.connect()
+        properties = {name: await self.connection.properties(name)
+                      for name in ("InputCapture", "RemoteDesktop", "ScreenCast")}
+        missing = []
+        for name, prop, mask in (("InputCapture", "SupportedCapabilities", 2),
+                                 ("RemoteDesktop", "AvailableDeviceTypes", 2),
+                                 ("ScreenCast", "AvailableCursorModes", 4),
+                                 ("ScreenCast", "AvailableSourceTypes", 1)):
+            if not properties[name].get(prop, 0) & mask:
+                missing.append(f"{name}.{prop}")
+        return properties, missing
+
+    def save_token(self, name, response):
+        token = response.get("restore_token")
+        if token:
+            self.tokens[name] = token
+        else:
+            self.tokens.pop(name, None)
+        self.token_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.token_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self.tokens), encoding="utf-8")
+        temporary.chmod(0o600)
+        temporary.replace(self.token_file)
+
+    def restore_options(self, name):
+        options = self.variants(persist_mode=("u", 2))
+        if isinstance(self.tokens.get(name), str):
+            options.update(self.variants(restore_token=("s", self.tokens[name])))
+        return options
+
+    async def start(self):
+        properties, missing = await self.probe()
+        if missing:
+            raise RuntimeError("Wayland desktop missing required support: " + ", ".join(missing))
+        from .wayland_ei import CaptureTransport
+        self.transport = CaptureTransport(self.fail)
+        helper = Path(__file__).with_name("kms-wayland-cursor")
+        if not helper.is_file():
+            raise RuntimeError("Wayland cursor verifier is missing; build scripts/build-wayland-helper.py into companion/kms_companion/kms-wayland-cursor")
+        result = await self.connection.request("RemoteDesktop", "CreateSession", "a{sv}",
+            [self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)))])
+        self.remote = result["session_handle"]; self.sessions.append(self.remote)
+        options = self.variants(types=("u", 2))
+        if properties["RemoteDesktop"].get("version", 0) >= 2:
+            options.update(self.restore_options("remote"))
+        await self.connection.request("RemoteDesktop", "SelectDevices", "oa{sv}", [self.remote, options])
+        await self.connection.request("ScreenCast", "SelectSources", "oa{sv}",
+            [self.remote, self.variants(types=("u", 1), multiple=("b", True), cursor_mode=("u", 4))])
+        result = await self.connection.request("RemoteDesktop", "Start", "osa{sv}", [self.remote, "", {}])
+        self.save_token("remote", result)
+        if not result.get("devices", 0) & 2:
+            raise RuntimeError("Wayland pointer-control permission was not granted")
+        self.streams = result.get("streams", [])
+        version = properties["InputCapture"].get("version", 0)
+        if version >= 2:
+            reply = await self.connection.call(PREFIX + "InputCapture", "CreateSession2", "a{sv}",
+                [self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)))])
+            self.capture = unpack(reply.body[0])["session_handle"]; self.sessions.append(self.capture)
+            options = self.restore_options("capture")
+            options.update(self.variants(capabilities=("u", 2)))
+            result = await self.connection.request("InputCapture", "Start", "osa{sv}", [self.capture, "", options])
+            self.save_token("capture", result)
+        else:
+            result = await self.connection.request("InputCapture", "CreateSession", "sa{sv}",
+                ["", self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)), capabilities=("u", 2))])
+            self.capture = result["session_handle"]; self.sessions.append(self.capture)
+        if not result.get("capabilities", 0) & 2:
+            raise RuntimeError("Wayland edge-capture permission was not granted")
+        zones = await self.connection.request("InputCapture", "GetZones", "oa{sv}", [self.capture, {}])
+        screens = [Rect(x, y, w, h) for w, h, x, y in zones["zones"]]
+        self.zone_set = zones["zone_set"]
+        self.desktop.set_screens(screens)
+        mapped = []
+        for node, info in self.streams:
+            if "position" not in info or "size" not in info or info.get("source_type", 1) != 1:
+                raise RuntimeError("Wayland screen streams must provide monitor position and logical size")
+            rect = Rect(*info["position"], *info["size"])
+            if rect not in screens or rect in [item[2] for item in mapped]:
+                raise RuntimeError("Wayland capture zones and screen streams use incompatible coordinates")
+            mapped.append((node, info, rect))
+        if len(mapped) != len(screens):
+            raise RuntimeError("Select every monitor so Wayland can verify pointer arrival across the desktop")
+        self.streams = mapped
+        reply = await self.connection.call(PREFIX + "InputCapture", "ConnectToEIS", "oa{sv}", [self.capture, {}])
+        self.transport.connect(reply.unix_fds[reply.body[0]])
+        for node, info, rect in self.streams:
+            reply = await self.connection.call(PREFIX + "ScreenCast", "OpenPipeWireRemote", "oa{sv}", [self.remote, {}])
+            fd = reply.unix_fds[reply.body[0]]
+            try:
+                target = f"serial:{info['pipewire-serial']}" if "pipewire-serial" in info else str(node)
+                process = await asyncio.create_subprocess_exec(str(helper), str(fd), target,
+                    pass_fds=(fd,), env=_system_environment(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            finally:
+                os.close(fd)
+            self.processes.append(process)
+            self.readers.append(asyncio.create_task(self.read_cursor(process, node, rect)))
+        deadline = time.monotonic() + 5
+        while len(self.streaming) != len(mapped) or not self.transport.connected:
+            if (time.monotonic() > deadline or self.transport.error or self.failure
+                    or any(p.returncode is not None for p in self.processes)):
+                raise RuntimeError("Wayland cursor-verification streams did not start")
+            await asyncio.sleep(.02)
+        if self.failure:
+            raise RuntimeError(self.failure)
+
+    async def read_cursor(self, process, node, rect):
+        try:
+            while line := await process.stdout.readline():
+                event = json.loads(line)
+                if event.get("stream"):
+                    self.streaming.add(node)
+                elif event.get("hidden"):
+                    self.cursor.pop(node, None)
+                elif "x" in event and "y" in event:
+                    captured = event.get("time", -1)
+                    if (not isinstance(captured, (int, float)) or not math.isfinite(captured)
+                            or not 0 <= time.monotonic() - captured < 5):
+                        self.cursor.pop(node, None)
+                        continue
+                    self.cursor[node] = (rect.x + event["x"] * rect.width,
+                                         rect.y + event["y"] * rect.height, captured)
+                self.cursor_changed.set()
+            self.fail("Wayland cursor-verification stream disconnected; run setup again")
+        except (TypeError, ValueError, OSError) as error:
+            self.fail(f"Wayland cursor metadata failed: {error}")
+
+    def signal(self, path, interface, member, body):
+        if self.closing:
+            return
+        if interface == PREFIX + "Session" and member == "OwnerLost":
+            self.fail("Wayland desktop portal restarted; run setup again")
+        elif interface == PREFIX + "Session" and member == "Closed" and path in self.sessions:
+            self.fail("Wayland permission session ended; run setup again")
+        elif interface == PREFIX + "InputCapture" and body and body[0] == self.capture:
+            if member == "Activated":
+                self.activation = body[1].get("activation_id")
+                self.desktop.activated(self.activation, body[1].get("barrier_id"), body[1].get("cursor_position", (0, 0)))
+            elif member == "Deactivated":
+                self.activation = None
+                with self.desktop.lock:
+                    self.desktop.capture = None
+            elif member == "Disabled":
+                self.armed = False
+                with self.desktop.lock:
+                    self.desktop.armed = False
+            elif member == "ZonesChanged":
+                self.fail("Wayland display geometry changed; run setup again to rebuild sessions")
+
+    async def release(self):
+        if self.capture and self.activation is not None:
+            activation, self.activation = self.activation, None
+            try:
+                await self.connection.call(PREFIX + "InputCapture", "Release", "oa{sv}",
+                    [self.capture, self.variants(activation_id=("u", activation))])
+            except (RuntimeError, OSError, asyncio.TimeoutError) as error:
+                self.fail(f"Wayland capture could not be released: {error}")
+
+    async def set_capture(self, enabled, corner):
+        async with self.guard:
+            try:
+                if not enabled:
+                    await self.release()
+                    if self.armed:
+                        await self.connection.call(PREFIX + "InputCapture", "Disable", "oa{sv}", [self.capture, {}])
+                    self.armed = False
+                    return
+                if self.barrier_corner != corner:
+                    barriers = [self.variants(barrier_id=("u", identifier), position=("(iiii)", list(line)))
+                                for identifier, (_, line) in pointer_barriers(self.desktop.screens(), corner).items()]
+                    result = await self.connection.request("InputCapture", "SetPointerBarriers", "oa{sv}aa{sv}u",
+                        [self.capture, {}, barriers, self.zone_set], timeout=2)
+                    if result.get("failed_barriers"):
+                        raise RuntimeError("Wayland rejected one or more screen-edge barriers")
+                    self.barrier_corner = corner
+                if not self.armed:
+                    await self.connection.call(PREFIX + "InputCapture", "Enable", "oa{sv}", [self.capture, {}])
+                self.armed = True
+            except (RuntimeError, OSError, asyncio.TimeoutError) as error:
+                self.fail(str(error))
+
+    async def place(self, x, y):
+        await self.set_capture(False, self.desktop.corner)
+        target = next(((node, rect) for node, _, rect in self.streams if rect.contains(x, y)), None)
+        if target is None or not self.desktop.ready():
+            return False
+        node, rect = target
+        before = time.monotonic()
+        await self.connection.call(PREFIX + "RemoteDesktop", "NotifyPointerMotionAbsolute", "oa{sv}udd",
+            [self.remote, {}, node, float(x - rect.x), float(y - rect.y)])
+        deadline = before + .12
+        while self.desktop.ready():
+            observed = self.cursor.get(node)
+            if observed and observed[2] >= before and abs(observed[0] - x) <= 1 and abs(observed[1] - y) <= 1:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self.cursor_changed.clear()
+            try:
+                await asyncio.wait_for(self.cursor_changed.wait(), remaining)
+            except asyncio.TimeoutError:
+                return False
+        return False
+
+    async def close(self):
+        self.closing = True
+        for task in self.readers:
+            task.cancel()
+        if self.readers:
+            await asyncio.gather(*self.readers, return_exceptions=True)
+        for process in self.processes:
+            if process.returncode is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(process.wait(), 1)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+        if self.transport:
+            self.transport.close()
+        for session in reversed(self.sessions):
+            try:
+                await self.connection.call(PREFIX + "Session", "Close", path=session)
+            except (RuntimeError, OSError, asyncio.TimeoutError):
+                pass
+        self.connection.close()

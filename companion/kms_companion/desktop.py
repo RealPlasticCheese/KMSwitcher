@@ -31,6 +31,50 @@ def _system_environment():
     return environment
 
 
+def is_wayland_session():
+    session = os.environ.get("XDG_SESSION_TYPE")
+    return sys.platform.startswith("linux") and (
+        session == "wayland" or (not session and bool(os.environ.get("WAYLAND_DISPLAY")))
+    )
+
+
+class LinuxSession:
+    """Check whether the graphical session is active and unlocked."""
+
+    def __init__(self):
+        self.lock_checked, self.unlocked = 0, False
+
+    def ready(self):
+        if time.monotonic() - self.lock_checked < 1:
+            return self.unlocked
+        self.lock_checked = time.monotonic()
+        self.unlocked = False
+        # Fail closed if the session manager cannot establish desktop readiness.
+        session = os.environ.get("XDG_SESSION_ID")
+        if not session:
+            return False
+        try:
+            info = subprocess.check_output(["loginctl", "show-session", session,
+                "-p", "Active", "-p", "LockedHint"], text=True, timeout=2, env=_system_environment())
+            self.unlocked = {"Active=yes", "LockedHint=no"} <= set(info.splitlines())
+            desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+            interfaces = {"cinnamon": ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"),
+                          "mate": ("org.mate.ScreenSaver", "/org/mate/ScreenSaver"),
+                          "xfce": ("org.xfce.ScreenSaver", "/org/xfce/ScreenSaver"),
+                          "gnome": ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")}
+            for name, (bus, path) in interfaces.items():
+                if name not in desktop or not self.unlocked:
+                    continue
+                active = subprocess.check_output(["gdbus", "call", "--session", "--dest", bus,
+                    "--object-path", path, "--method", bus + ".GetActive"], text=True, timeout=2,
+                    stderr=subprocess.DEVNULL, env=_system_environment())
+                self.unlocked = active.strip() == "(false,)"
+                break
+        except (OSError, subprocess.SubprocessError):
+            self.unlocked = False
+        return self.unlocked
+
+
 class WindowsDesktop:
     name = "Windows"
 
@@ -108,7 +152,7 @@ class X11Desktop:
         if not self.display:
             raise UnsupportedDesktop("An accessible X11 desktop session is required")
         self.root = self.x.XDefaultRootWindow(self.display)
-        self.lock_checked, self.unlocked = 0, False
+        self.session = LinuxSession()
 
     def screens(self):
         output = subprocess.check_output(["xrandr", "--listactivemonitors"], text=True, timeout=3,
@@ -132,7 +176,7 @@ class X11Desktop:
         return x.value, y.value
 
     def place(self, x, y):
-        self.lock_checked = 0
+        self.session.lock_checked = 0
         if not self.ready():
             return False
         self.x.XWarpPointer(self.display, 0, self.root, 0, 0, 0, 0, x, y)
@@ -140,41 +184,15 @@ class X11Desktop:
         return self.pointer() == (x, y)
 
     def ready(self):
-        if time.monotonic() - self.lock_checked < 1:
-            return self.unlocked
-        self.lock_checked = time.monotonic()
-        self.unlocked = False
-        # Fail closed if the session manager cannot establish desktop readiness.
-        session = os.environ.get("XDG_SESSION_ID")
-        if not session:
-            return False
-        try:
-            info = subprocess.check_output(["loginctl", "show-session", session,
-                "-p", "Active", "-p", "LockedHint"], text=True, timeout=2, env=_system_environment())
-            self.unlocked = "Active=yes" in info and "LockedHint=no" in info
-            desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
-            interfaces = {"cinnamon": ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"),
-                          "mate": ("org.mate.ScreenSaver", "/org/mate/ScreenSaver"),
-                          "xfce": ("org.xfce.ScreenSaver", "/org/xfce/ScreenSaver"),
-                          "gnome": ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")}
-            for name, (bus, path) in interfaces.items():
-                if name not in desktop or not self.unlocked:
-                    continue
-                active = subprocess.check_output(["gdbus", "call", "--session", "--dest", bus,
-                    "--object-path", path, "--method", bus + ".GetActive"], text=True, timeout=2,
-                    stderr=subprocess.DEVNULL, env=_system_environment())
-                self.unlocked = active.strip() == "(false,)"
-                break
-        except (OSError, subprocess.SubprocessError):
-            self.unlocked = False
-        return self.unlocked
+        return self.session.ready()
 
 
 def create_desktop():
     if sys.platform == "win32":
         return WindowsDesktop()
     if sys.platform.startswith("linux"):
-        if os.environ.get("XDG_SESSION_TYPE") == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
-            raise UnsupportedDesktop("Wayland edge capture/placement requires a compositor portal backend; XWayland is not a substitute. CLI configuration remains available.")
+        if is_wayland_session():
+            from .wayland import WaylandDesktop
+            return WaylandDesktop()
         return X11Desktop()
-    raise UnsupportedDesktop("Automatic switching currently supports Windows and Linux X11")
+    raise UnsupportedDesktop("Automatic switching requires Windows or a supported Linux desktop")

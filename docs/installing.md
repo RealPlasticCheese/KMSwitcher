@@ -104,9 +104,8 @@ sessions. Profiles/reports survive upgrades/removal. Live capture requires Linux
 
 ## Optional Companion
 
-Download the Companion packages from its successful component pipeline or the
-**Assemble Downloads** run. Extract the download before running an installer. Python,
-ESP-IDF and a source checkout are not needed.
+Download the Companion installer from GitHub Releases. Python, ESP-IDF and a
+source checkout are not needed.
 
 For companion-reported PC state and automatic jiggler suspension, see
 [computer power reporting](computer-power.md).
@@ -127,17 +126,21 @@ The portable ZIP contains the same application. Extract it and open
 
 ## Linux
 
-On Mint, Ubuntu or Debian, open the `.deb` in the software installer. On Fedora,
-open the `.rpm`. The package manager installs the required desktop libraries
-and USB access rules. Reconnect the receiver/programming cable after installing,
-then open **KMSwitcher** from the application menu. Some desktop package tools
-only install local packages through the terminal:
+Download the Companion and Firmware Setup packages you want to use. Choose
+`.rpm` on Fedora KDE or Fedora Workstation and `.deb` on Ubuntu, Debian or
+Linux Mint. The package manager installs the required desktop libraries and
+USB access rules. Run one of these commands from the download directory, using
+the versions in your filenames:
 
 ```sh
-sudo apt install ./kmswitcher_VERSION_amd64.deb
+sudo apt install ./kmswitcher-companion_VERSION_amd64.deb ./kmswitcher-firmware-setup_VERSION_amd64.deb
 # Fedora:
-sudo dnf install ./kmswitcher-VERSION.x86_64.rpm
+sudo dnf install ./kmswitcher-companion-VERSION-1.x86_64.rpm ./kmswitcher-firmware-setup-VERSION-1.x86_64.rpm
 ```
+
+Reconnect the receiver and programming cable after installation. Open
+**KMSwitcher** for the Companion or **KMSwitcher Firmware Setup** for flashing
+and recovery. Firmware Setup imports the regular firmware ZIP separately.
 
 The tar archive includes `install.sh` and `START-HERE.md`. Extract it, then run
 `sh install.sh`; it requests administrator access to install the desktop entry,
@@ -146,10 +149,10 @@ listed in the native package dependencies first. The portable uninstaller is
 `sudo /opt/kmswitcher/uninstall-portable.sh`; use your package manager to remove
 a DEB/RPM installation. Local preferences are retained.
 
-Linux binaries target x86-64, glibc 2.35 or newer. Automatic edge switching
-requires X11. On Wayland, firmware setup and CLI configuration remain available,
-but automatic switching needs a future desktop backend. A tray icon appears
-when the desktop supports it; otherwise the settings window remains available.
+Linux binaries target x86-64 with glibc 2.35 or newer. Firmware Setup and
+Companion device management can run in Wayland sessions. For automatic edge
+switching on Wayland, see [experimental Wayland setup](wayland.md). A tray icon
+appears when the desktop supports it. The settings window also works without a tray.
 
 ## Guided firmware installation
 

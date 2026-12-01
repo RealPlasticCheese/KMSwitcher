@@ -111,7 +111,12 @@ class Agent:
 
     def status(self):
         with self.snapshot_lock:
-            return dict(self.snapshot)
+            snapshot = dict(self.snapshot)
+        if self.desktop and hasattr(self.desktop, "set_capture"):
+            snapshot.update(backend=self.desktop.name, wayland_reason=self.desktop.reason)
+            if snapshot.get("connected") and not self.desktop.ready():
+                snapshot.update(reason=self.desktop.reason, ready=False)
+        return snapshot
 
     def close(self):
         self.power_monitor.close()
@@ -134,6 +139,11 @@ class Agent:
                         pointer_parking=self.pointer_parking,
                         recovery_session=self.recovery_notices.session,
                         recovery_events=list(self.recovery_notices.events))
+        if command == "desktop-setup":
+            if not self.desktop or not hasattr(self.desktop, "setup"):
+                raise ValueError("Wayland setup is only available in a Wayland desktop session")
+            self.next_screens = self.next_heartbeat = 0
+            return self.desktop.setup()
         if command == 'diagnostics-status':
             return dict(self.journal.state, entries=list(self.journal.state['entries']), recovery_events=list(self.recovery_notices.events))
         if command == 'diagnostics-refresh':
@@ -189,6 +199,8 @@ class Agent:
             self.enabled = bool(args["enabled"])
             self.save_local_preferences()
             self.update(enabled=self.enabled)
+            if not self.enabled and hasattr(self.desktop, "set_capture"):
+                self.desktop.set_capture(False)
             if self.receiver:
                 self.receiver.heartbeat(self.enabled, bool(self.desktop and self.desktop.ready()))
             return {"enabled": self.enabled}
@@ -287,7 +299,10 @@ class Agent:
             self.report_power(s)
         with self.power_lock:
             awake = self.power_state in (PowerState.UNKNOWN, PowerState.AWAKE)
+        capture = getattr(self.desktop, "set_capture", None)
         if not awake:
+            if capture:
+                capture(False)
             self.edge = None
             self.last_active, self.receiver_identity = False, None
             self.parking_request = None
@@ -295,7 +310,13 @@ class Agent:
             return
         self.journal.tick(self.receiver)
         if s.get('diagnostics') and self.snapshot.get('master_connected') is False and now < self.next_heartbeat:
+            if capture:
+                capture(False)
             return
+        geometry_current = True
+        if capture:
+            screens = self.desktop.screens()
+            geometry_current = bool(screens and normalize(screens) == (self.screens, self.origin))
         identity = self.connection_identity(s)
         departed = self.last_active and not s["active"] and identity == self.receiver_identity
         parking_request = self.parking_request
@@ -309,19 +330,20 @@ class Agent:
             self.parking_request = None
             self.last_event = s["event"]
             ready = False
-            if self.enabled and s["event_geometry"] == self.geometry_version and self.desktop.ready():
+            if self.enabled and geometry_current and s["event_geometry"] == self.geometry_version and self.desktop.ready():
                 ready = self.desktop.place(s["event_x"] + self.origin[0], s["event_y"] + self.origin[1])
             self.receiver.request(Op.READY, words(s["event"], 0 if ready else 1), timeout=.25)
+            self.update(last_handoff="Pointer arrival confirmed" if ready else "Pointer arrival unconfirmed; source retained")
             self.cooldown, self.edge = now + .5, None
             # Background peer discovery can block on a radio round trip. Finish
             # the arrival before starting that work or another heartbeat.
             return
-        if departed and parking_request and parking_request[1:] == (identity, s["generation"]):
+        if not capture and departed and parking_request and parking_request[1:] == (identity, s["generation"]):
             self.park_pointer(s, parking_request[0])
         if s.get("clipboard"):
             self.clipboard.pump(self.receiver, s, bool(self.desktop and self.desktop.ready()))
         if now >= self.next_heartbeat:
-            ready = bool(self.desktop and self.desktop.ready() and self.screens)
+            ready = bool(self.desktop and geometry_current and self.desktop.ready() and self.screens)
             try:
                 revision, selected, generation, topology_revision = self.receiver.heartbeat(self.enabled, ready)
             except DeviceError as error:
@@ -333,6 +355,8 @@ class Agent:
                     raise DeviceError('Master connection lost; reconnecting') from error
                 self.update(connected=True, master_connected=False, **s, enabled=self.enabled, ready=False,
                             reason='Master unavailable; local logs are available')
+                if capture:
+                    capture(False)
                 self.next_heartbeat = now + 2
                 return
             if self.revision != revision:
@@ -341,7 +365,8 @@ class Agent:
                         serial=getattr(self.receiver, "info", {}).get("serial_number"),
                         topology_revision=topology_revision,
                         backend=self.desktop.name if self.desktop else "Unavailable", revision=revision,
-                        reason="Ready" if ready else self.desktop_error, power_notifications=self.power_monitor.reason)
+                        reason=self.desktop.reason if capture else ("Ready" if ready else self.desktop_error),
+                        power_notifications=self.power_monitor.reason)
             self.next_heartbeat = now + .7
         if s.get('diagnostics') and s.get('master_boot') and now >= self.next_recovery and not self.journal.phase and self.recovery_unsupported != s['master_boot']:
             try:
@@ -355,18 +380,24 @@ class Agent:
                 pass  # A status probe never disconnects the USB owner or creates a popup.
             self.recovery_slot = self.recovery_slot % 7 + 1
             self.next_recovery = now + 1
-        if self.desktop and now >= self.next_screens and self.desktop.ready():
-            rects, origin = normalize(self.desktop.screens())
+        if self.desktop and now >= self.next_screens and (capture or self.desktop.ready()):
+            screens = self.desktop.screens()
+            rects, origin = normalize(screens) if screens else ([], (0, 0))
             if rects != self.screens or origin != self.origin:
                 self.geometry_version = (self.geometry_version + 1) & 0xffffffff or 1
                 self.receiver.heartbeat(self.enabled, False)
-                self.receiver.screens(rects, self.geometry_version)
+                if rects:
+                    self.receiver.screens(rects, self.geometry_version)
                 self.screens, self.origin = rects, origin
                 self.update(screens=[r.as_dict() for r in rects])
                 self.cooldown = now + .5
                 self.next_heartbeat = 0
             self.next_screens = now + 1
-        if not self.desktop or not self.enabled or not self.config or not self.config["enabled"] or not s["active"] or s["held"] or not self.desktop.ready() or now < self.cooldown:
+        switching = (self.desktop and geometry_current and self.enabled and self.config and self.config["enabled"] and
+                     s["active"] and not s["held"] and now >= self.cooldown and self.desktop.ready())
+        if capture:
+            capture(bool(switching), self.config["corner"] if self.config else 8)
+        if not switching:
             self.edge = None
             self.last_motion = s["motion_sequence"]
             return
@@ -375,10 +406,20 @@ class Agent:
         if not fresh:
             if now - self.edge_motion_at > .12:
                 self.edge = None
+                if hasattr(self.desktop, "release"):
+                    self.desktop.release()
             return
-        point = self.desktop.pointer()
+        if hasattr(self.desktop, "poll_crossing"):
+            event = self.desktop.poll_crossing((s["dx"], s["dy"]), self.config["corner"])
+            if event is None:
+                self.edge = None
+                return
+            direction, point = event
+        else:
+            point = self.desktop.pointer()
+            direction = crossing(self.screens, (point[0] - self.origin[0], point[1] - self.origin[1]),
+                                 (s["dx"], s["dy"]), self.config["corner"])
         local = point[0] - self.origin[0], point[1] - self.origin[1]
-        direction = crossing(self.screens, local, (s["dx"], s["dy"]), self.config["corner"])
         self.edge_motion_at = now
         if direction is None:
             self.edge = None
@@ -388,8 +429,13 @@ class Agent:
             self.edge = None
             self.cooldown = now + .5
             self.parking_request = None
-            reply = self.receiver.request(Op.CROSS, words(s["generation"], direction, *local, self.geometry_version), timeout=.4)
-            self.parking_request = (reply.id, identity, s["generation"])
+            try:
+                reply = self.receiver.request(Op.CROSS, words(s["generation"], direction, *local, self.geometry_version), timeout=.4)
+                if not capture:
+                    self.parking_request = (reply.id, identity, s["generation"])
+            finally:
+                if capture:
+                    self.desktop.release()
 
     def _disconnect_receiver(self):
         receiver, self.receiver = self.receiver, None
@@ -408,6 +454,8 @@ class Agent:
             self.stop_event.set()
         finally:
             self._disconnect_receiver()
+            if self.desktop and hasattr(self.desktop, "close"):
+                self.desktop.close()
 
     def _run_session(self):
         self.desktop_error = "Desktop unavailable"
@@ -431,6 +479,8 @@ class Agent:
             except RejectedCommand as error:
                 self.update(last_handoff=str(error))
             except (OSError, DeviceError, ValueError, UnsupportedDesktop, subprocess.SubprocessError) as error:
+                if hasattr(self.desktop, "set_capture"):
+                    self.desktop.set_capture(False)
                 self.update(reason=str(error), connected=False, ready=False)
                 self._disconnect_receiver()
                 self.journal.cancel('Dongle disconnected; refresh after it reconnects')

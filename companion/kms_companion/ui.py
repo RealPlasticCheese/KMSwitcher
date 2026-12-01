@@ -10,6 +10,7 @@ import shutil
 import sys
 from . import ipc
 from .clipboard_preferences import CONTENT_LABELS, automatic_modes
+from .desktop import is_wayland_session
 from .power import power_label
 from .protocol import default_config, encode_config, join_tolerances
 
@@ -180,6 +181,10 @@ def launch(*, execute=True, tray_only=False):
             controls.addWidget(self.global_enabled)
             controls.addStretch()
             desk_box.addLayout(controls)
+            if is_wayland_session():
+                self.wayland_setup = QPushButton("Set up Wayland switching (experimental)…")
+                self.wayland_setup.clicked.connect(lambda: self.submit("desktop-setup"))
+                desk_box.addWidget(self.wayland_setup)
             instructions = QLabel("Drag a dongle's screens to arrange your desk. Nearby edges snap together. Offline dongles keep their remembered screens.")
             instructions.setWordWrap(True); desk_box.addWidget(instructions)
             self.scene = QGraphicsScene()
@@ -458,6 +463,8 @@ def launch(*, execute=True, tray_only=False):
             self.tray_enabled.setChecked(s.get("enabled", False))
             text = f"Dongle {s.get('slot', '?')} · selected {s.get('selected', '?')} · {s.get('backend', 'Waiting')} · {s.get('reason', '')}"
             self.status_label.setText(text); self.tray.setToolTip(text)
+            if hasattr(self, "wayland_setup"):
+                self.wayland_setup.setToolTip(s.get("wayland_reason", ""))
             topology = s.get("topology_revision")
             connected = s.get("connected", s.get("revision") is not None)
             if not connected:

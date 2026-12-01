@@ -5,8 +5,8 @@ format=$1
 directory=$2
 product=$3
 name=kmswitcher-$product
-export QT_QPA_PLATFORM=xcb
-export XDG_SESSION_TYPE=x11
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}"
 export XDG_CONFIG_HOME=/tmp/kmswitcher-tools-installer-smoke
 mkdir -p "$XDG_CONFIG_HOME/KMSwitcher" "$HOME/.config/kmswitcher-stress"
 printf '%s' '{"installer_test":"preserve"}' > "$HOME/.config/kmswitcher-stress/profile.json"

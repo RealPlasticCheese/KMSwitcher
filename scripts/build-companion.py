@@ -106,6 +106,11 @@ def build(identity, output, product="companion"):
                     "--workpath", str(ROOT / ("build/pyinstaller-" + product)), str(ROOT / "packaging/companion.spec")],
                    cwd=ROOT, env=environment, check=True)
     app = output / {"companion": "kmswitcher", "setup": "kmswitcher-setup", "stress": "kmswitcher-stress"}[product]
+    if product == "companion" and sys.platform == "linux":
+        # Use the distribution's PipeWire libraries and modules together.
+        subprocess.run([sys.executable, str(ROOT / "scripts/build-wayland-helper.py"),
+                        str(app / "_internal/kms_companion/kms-wayland-cursor")], check=True)
+        shutil.copy2(ROOT / "docs/wayland.md", app / "wayland.md")
     shutil.copy2(ROOT / "docs/installing.md", app / "START-HERE.md")
     if product == "companion":
         shutil.copy2(ROOT / "docs/computer-power.md", app / "computer-power.md")
