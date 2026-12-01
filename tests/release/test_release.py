@@ -97,10 +97,13 @@ class ReleaseTests(unittest.TestCase):
             git("add", "."); git("commit", "-m", "Base release")
             git("update-ref", "refs/remotes/origin/main", "HEAD")
             module = script("release-version"); module.ROOT = root
-            with patch.dict(os.environ, BUILD_SOURCEBRANCH="refs/tags/v1.2.3", BUILD_BUILDID="123"), \
+            with patch.dict(os.environ, BUILD_SOURCEBRANCH="refs/tags/v1.2.3", BUILD_BUILDID="123",
+                            KMS_GITHUB_RELEASE_TAG=""), \
                  patch("sys.argv", ["release-version", "--output", str(root / "build/version.json")]):
                 module.main()
-                self.assertTrue(json.loads((root / "build/version.json").read_text())["stable"])
+                release = json.loads((root / "build/version.json").read_text())
+                self.assertTrue(release["stable"])
+                self.assertEqual(release["version"], "1.2.3")
                 (root / "change.txt").write_text("feature")
                 git("add", "."); git("commit", "-m", "Unmerged feature")
                 with self.assertRaises(subprocess.CalledProcessError): module.main()
