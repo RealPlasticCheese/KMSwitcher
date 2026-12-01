@@ -15,8 +15,11 @@ class BusTests(unittest.IsolatedAsyncioTestCase):
         from dbus_next.aio import MessageBus
         from kms_companion.wayland_portal import DESTINATION, PATH, PREFIX, PortalConnection
         self.daemon = await asyncio.create_subprocess_exec("dbus-daemon", "--session", "--nofork", "--print-address=1",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         address = (await self.daemon.stdout.readline()).decode().strip()
+        if not address:
+            _, error = await self.daemon.communicate()
+            self.fail("Could not start the private D-Bus daemon: " + error.decode(errors="replace").strip())
         self.environment = patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": address})
         self.environment.start()
         self.service = await MessageBus(bus_address=address).connect()

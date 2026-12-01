@@ -13,4 +13,11 @@ RUN apt-get update -qq \
 RUN python3 -m venv /opt/kms-build-venv
 ENV PATH=/opt/kms-build-venv/bin:$PATH
 RUN --mount=type=cache,target=/root/.cache/pip python scripts/install-build-dependencies.py
+ARG BUILD_UID=1000
+ARG BUILD_GID=1000
+# D-Bus session tests need a password database entry for the runner's UID.
+RUN if ! getent group "$BUILD_GID" >/dev/null; then groupadd --gid "$BUILD_GID" kms-build; fi \
+    && if ! getent passwd "$BUILD_UID" >/dev/null; then \
+        useradd --no-create-home --uid "$BUILD_UID" --gid "$BUILD_GID" kms-build; \
+    fi
 WORKDIR /src

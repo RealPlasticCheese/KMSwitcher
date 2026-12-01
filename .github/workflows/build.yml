@@ -103,7 +103,8 @@ jobs:
           persist-credentials: false
       - name: Build on Ubuntu 22.04 and test packages
         run: |
-          docker build -f packaging/linux/Dockerfile.build -t kmswitcher-build .
+          docker build -f packaging/linux/Dockerfile.build -t kmswitcher-build \
+            --build-arg BUILD_UID="$(id -u)" --build-arg BUILD_GID="$(id -g)" .
           docker run --rm -i --user "$(id -u):$(id -g)" -e HOME=/tmp -e USER="$(id -un)" \
             -e PRODUCT -e APP_DIRECTORY -e KMS_GITHUB_RELEASE_TAG \
             -e GITHUB_REF -e GITHUB_EVENT_NAME -e GITHUB_RUN_NUMBER \

@@ -19,8 +19,12 @@ if product == 'stress':
     data += [(str(source / 'kms_stress/build-info.json'), 'kms_stress')]
 
 def analyze(entry):
-    return Analysis([str(source / entry)], pathex=[str(source)], binaries=[], datas=data,
+    analysis = Analysis([str(source / entry)], pathex=[str(source)], binaries=[], datas=data,
         hiddenimports=hidden, hookspath=[], excludes=['PyQt5', 'PyQt6', 'PySide2'] + ([] if product == 'stress' else ['kms_stress']) + (['kms_update', 'esptool'] if product == 'companion' else ['kms_companion']), noarchive=False)
+    if sys.platform == 'linux':
+        # Fontconfig must match the distribution's /etc/fonts configuration.
+        analysis.binaries = [entry for entry in analysis.binaries if not entry[0].startswith('libfontconfig.so')]
+    return analysis
 
 entries = [] if product == 'companion' else [('firmware-entry.py', 'kms-firmware', True), ('setup-entry.py', 'kms-setup', False)]
 if product == 'companion': entries += [('cli-entry.py', 'kmswitcher', True), ('gui-entry.py', 'kmswitcher-gui', False)]

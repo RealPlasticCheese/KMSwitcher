@@ -23,6 +23,8 @@ def check(app):
     product = identity.get("product", "companion")
     if (app / "firmware").exists() or (app / "KMSwitcher.html").exists():
         raise ValueError("Applications must not embed firmware or the web console")
+    if os.name != "nt" and any((app / "_internal").glob("libfontconfig.so*")):
+        raise ValueError("Linux applications must use the distribution's Fontconfig library")
     if product != "companion":
         check_maintenance(app, identity, product)
         return
