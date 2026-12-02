@@ -390,6 +390,38 @@ class AgentTests(unittest.TestCase):
         self.agent.receiver.heartbeat.assert_called_once()
         self.assertEqual(self.agent.receiver.commands, [])
 
+    def test_wayland_parks_only_after_a_confirmed_edge_departure_with_a_stationary_pointer(self):
+        desktop = self.agent.desktop
+        desktop.poll_crossing = lambda _motion, _corner: (1, desktop.point)
+        desktop.set_capture = Mock()
+        desktop.release = Mock()
+        desktop.pointer = Mock(side_effect=AssertionError("Wayland cannot query the global pointer"))
+        for confirmed, observations, expected in (
+                (True, [(99, 50), (99, 50)], [(99, 99)]),
+                (False, [(99, 50)], []),
+                (True, [(99, 50), (80, 50)], []),
+                (True, [None], [])):
+            with self.subTest(confirmed=confirmed, observations=observations):
+                self.agent.receiver.s["active"] = True
+                desktop.moves.clear()
+                desktop.parking_pointer = Mock(side_effect=observations)
+                self.begin_edge_handoff()
+                self.agent.receiver.edge_departure = self.agent.parking_request[0] if confirmed else 0
+                self.agent.receiver.heartbeat = Mock(return_value=(1, 3, 4, 1))
+                self.agent.receiver.s["active"] = False
+                self.agent.step()
+                self.agent.step()
+                self.assertEqual(desktop.moves, expected)
+        desktop.pointer.assert_not_called()
+
+    def test_wayland_restore_requires_local_and_desk_switching(self):
+        restore = self.agent.desktop.restore = Mock()
+        for local, desk in ((False, True), (True, False), (True, True)):
+            self.agent.enabled = local
+            self.agent.config["enabled"] = desk
+            self.agent.step()
+        restore.assert_called_once_with()
+
     def test_parking_uses_current_screens_after_an_edge_handoff(self):
         self.begin_edge_handoff()
         self.agent.receiver.edge_departure = self.agent.parking_request[0]

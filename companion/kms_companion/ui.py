@@ -157,18 +157,6 @@ def launch(*, execute=True, tray_only=False):
             self.recovery_notifications.setChecked(True)
             self.recovery_notifications.clicked.connect(lambda enabled: self.submit('recovery-notifications', enabled=enabled))
             general_box.addWidget(self.recovery_notifications)
-            parking = QHBoxLayout()
-            parking.addWidget(QLabel("Park pointer after an edge switch:"))
-            self.pointer_parking = QComboBox()
-            from .geometry import POINTER_PARKING_MODES
-            for mode in POINTER_PARKING_MODES:
-                self.pointer_parking.addItem(mode.replace("-", " ").capitalize(), mode)
-            self.pointer_parking.setToolTip("Applies to this computer after a confirmed mouse edge switch. Uses the outermost screen edge; centre positions use the nearest real screen point if there is a gap. Keyboard and manual switches leave the pointer in place.")
-            self.pointer_parking.activated.connect(lambda index: self.submit(
-                "pointer-parking", mode=self.pointer_parking.itemData(index)))
-            parking.addWidget(self.pointer_parking)
-            parking.addStretch()
-            general_box.addLayout(parking)
             general_box.addStretch()
             desk = QWidget(); desk_box = QVBoxLayout(desk)
             self.tabs.addTab(desk, "Desk layout")
@@ -182,9 +170,26 @@ def launch(*, execute=True, tray_only=False):
             controls.addStretch()
             desk_box.addLayout(controls)
             if is_wayland_session():
-                self.wayland_setup = QPushButton("Set up Wayland switching (experimental)…")
+                self.wayland_setup = QPushButton("Enable Wayland switching…")
                 self.wayland_setup.clicked.connect(lambda: self.submit("desktop-setup"))
                 desk_box.addWidget(self.wayland_setup)
+            parking = QHBoxLayout()
+            parking_label = QLabel("Park pointer after an edge switch")
+            self.pointer_parking = QComboBox()
+            parking_label.setBuddy(self.pointer_parking)
+            from .geometry import POINTER_PARKING_MODES
+            for mode in POINTER_PARKING_MODES:
+                self.pointer_parking.addItem(mode.replace("-", " ").capitalize(), mode)
+            self.pointer_parking.setToolTip(
+                "Applies to this computer after a confirmed mouse edge switch. Uses the outermost screen edge. "
+                "Centre positions use the nearest real screen point if there is a gap. "
+                "Keyboard and manual switches leave the pointer in place.")
+            self.pointer_parking.activated.connect(lambda index: self.submit(
+                "pointer-parking", mode=self.pointer_parking.itemData(index)))
+            parking.addWidget(parking_label)
+            parking.addWidget(self.pointer_parking)
+            parking.addStretch()
+            desk_box.addLayout(parking)
             instructions = QLabel("Drag a dongle's screens to arrange your desk. Nearby edges snap together. Offline dongles keep their remembered screens.")
             instructions.setWordWrap(True); desk_box.addWidget(instructions)
             self.scene = QGraphicsScene()
@@ -464,7 +469,17 @@ def launch(*, execute=True, tray_only=False):
             text = f"Dongle {s.get('slot', '?')} · selected {s.get('selected', '?')} · {s.get('backend', 'Waiting')} · {s.get('reason', '')}"
             self.status_label.setText(text); self.tray.setToolTip(text)
             if hasattr(self, "wayland_setup"):
-                self.wayland_setup.setToolTip(s.get("wayland_reason", ""))
+                state = s.get("wayland_setup_state") or ("granted" if s.get("ready") else "required")
+                self.wayland_setup.setVisible(state != "granted")
+                self.wayland_setup.setEnabled(state in ("required", "reconnect"))
+                self.wayland_setup.setText({
+                    "reconnect": "Reconnect Wayland switching…",
+                    "requesting": "Waiting for Wayland permission…",
+                    "restoring": "Restoring Wayland permissions…",
+                }.get(state, "Enable Wayland switching…"))
+                explanation = "KMSwitcher needs permission to detect screen edges and place the pointer when you switch in."
+                reason = s.get("wayland_reason")
+                self.wayland_setup.setToolTip(f"{reason}\n\n{explanation}" if reason else explanation)
             topology = s.get("topology_revision")
             connected = s.get("connected", s.get("revision") is not None)
             if not connected:

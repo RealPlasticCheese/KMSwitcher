@@ -90,8 +90,8 @@ Cross-computer dragging and app-free absolute-HID operation are future work.
 
 The tray's **Settings** opens one window with **General**, **Desk layout**,
 **Clipboard**, **Transfers**, **Devices**, and **Radio** tabs. General contains
-login startup, recovery notifications and pointer parking. Desk layout contains
-screen placement and edge switching. Clipboard contains transport and per-type
+login startup and recovery notifications. Desk layout contains screen placement,
+edge switching and pointer parking. Clipboard contains transport and per-type
 receiving preferences; Transfers contains individual clipboard actions. Devices
 contains the master's keyboard, LED and jiggler preferences. Radio contains channel
 selection and resume controls. Device maintenance remains in the separate Firmware
@@ -99,11 +99,11 @@ Setup application; the companion no longer has a Set up / update devices message
 
 ## Pointer parking
 
-In **Settings → General**, **Park pointer after an edge switch** applies only to the
+In **Settings → Desk layout**, **Park pointer after an edge switch** applies only to the
 current computer and is saved automatically. Choose **Bottom right** (the default),
 **Bottom left**, **Top right**, **Top left**, **Top centre**, **Bottom centre**,
 **Left centre**, **Right centre**, or **Disabled**. Pointer parking works on
-Windows and Linux X11. Update the companion and S3 controller firmware
+Windows, Linux X11, and Wayland with switching permission granted. Update the companion and S3 controller firmware
 together for edge-only parking. Older controllers do not provide the required
 handoff receipt, so the updated companion leaves the pointer in place with them;
 existing switching remains available. No S2 firmware update is needed for parking.
@@ -249,8 +249,8 @@ to stderr. `desktop` is a read-only backend/monitor/pointer diagnostic.
 - Linux X11: libX11 for cursor access, XRandR for monitor rectangles, and logind
   session active/locked hints plus desktop screensaver state for readiness. Mint 22.1 Cinnamon/X11 is the
   reference machine. The helper runs as the ordinary desktop user.
-- Linux Wayland: an **experimental, opt-in** portal backend is available through
-  **Set up Wayland switching** or `kmswitcher wayland setup`. It requires input
+- Linux Wayland: use **Enable Wayland switching** or `kmswitcher wayland setup`
+  to grant access to the experimental portal backend. It requires input
   capture, pointer control, and screen streams with cursor metadata. Unsupported
   desktops remain unavailable for automatic switching; CLI configuration and
   manual switching remain available. It never falls back to XWayland coordinates.

@@ -113,7 +113,8 @@ class Agent:
         with self.snapshot_lock:
             snapshot = dict(self.snapshot)
         if self.desktop and hasattr(self.desktop, "set_capture"):
-            snapshot.update(backend=self.desktop.name, wayland_reason=self.desktop.reason)
+            snapshot.update(backend=self.desktop.name, wayland_reason=self.desktop.reason,
+                            wayland_setup_state=getattr(self.desktop, "setup_state", None))
             if snapshot.get("connected") and not self.desktop.ready():
                 snapshot.update(reason=self.desktop.reason, ready=False)
         return snapshot
@@ -265,20 +266,26 @@ class Agent:
         try:
             if not self.desktop.ready():
                 return
-            point = self.desktop.pointer()
+            pointer = getattr(self.desktop, "parking_pointer", self.desktop.pointer)
+            point = pointer()
+            if point is None:
+                return
             _, selected, _, _ = self.receiver.heartbeat(self.enabled, bool(self.screens))
-            current = self.receiver.status()
             if (getattr(self.receiver, "edge_departure", 0) != request_id or
-                    not 1 <= selected <= 7 or selected == status["slot"] or current["active"] or
-                    not current["usb_ready"] or self.connection_identity(current) != self.connection_identity(status) or
-                    current["generation"] != status["generation"] or current["event"] != status["event"]):
+                    not 1 <= selected <= 7 or selected == status["slot"]):
                 return
             target = parking_position(self.desktop.screens(), self.pointer_parking)
             # A directly connected mouse may have moved during the controller round trip.
-            if target is not None and self.desktop.pointer() == point:
-                if not self.desktop.place(*target):
-                    raise OSError("Desktop rejected pointer parking")
-                self.update(pointer_parking_error=None)
+            if target is None or pointer() != point:
+                return
+            current = self.receiver.status()
+            if (current["active"] or not current["usb_ready"] or
+                    self.connection_identity(current) != self.connection_identity(status) or
+                    current["generation"] != status["generation"] or current["event"] != status["event"]):
+                return
+            if target != point and not self.desktop.place(*target):
+                raise OSError("Desktop rejected pointer parking")
+            self.update(pointer_parking_error=None)
         except (OSError, DeviceError, ValueError, UnsupportedDesktop, subprocess.SubprocessError) as error:
             # Cosmetic placement must never disconnect the helper or retry during local use.
             self.update(pointer_parking_error=str(error))
@@ -317,6 +324,8 @@ class Agent:
             if capture:
                 capture(False)
             return
+        if self.enabled and self.config and self.config["enabled"] and hasattr(self.desktop, "restore"):
+            self.desktop.restore()
         geometry_current = True
         if capture:
             screens = self.desktop.screens()
@@ -344,7 +353,7 @@ class Agent:
             # Background peer discovery can block on a radio round trip. Finish
             # the arrival before starting that work or another heartbeat.
             return
-        if not capture and departed and parking_request and parking_request[1:] == (identity, s["generation"]):
+        if departed and parking_request and parking_request[1:] == (identity, s["generation"]):
             self.park_pointer(s, parking_request[0])
         if s.get("clipboard"):
             self.clipboard.pump(self.receiver, s, bool(self.desktop and self.desktop.ready()))
@@ -437,8 +446,7 @@ class Agent:
                 self.desktop.release()
                 capture(False)
             reply = self.receiver.request(Op.CROSS, words(s["generation"], direction, *local, self.geometry_version), timeout=.4)
-            if not capture:
-                self.parking_request = (reply.id, identity, s["generation"])
+            self.parking_request = (reply.id, identity, s["generation"])
 
     def _disconnect_receiver(self):
         receiver, self.receiver = self.receiver, None
