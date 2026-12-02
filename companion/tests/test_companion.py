@@ -200,19 +200,36 @@ class AgentTests(unittest.TestCase):
         self.agent.receiver.commands.clear()
         self.time.return_value = 12; self.agent.step()
         self.assertEqual(self.agent.receiver.commands, [])
-    def test_wayland_edge_events_use_routed_motion_and_release_capture_after_crossing(self):
+    def test_wayland_edge_events_use_routed_motion_and_release_capture_before_crossing(self):
         class EventDesktop(FakeDesktop):
             def __init__(self):
                 super().__init__()
                 self.released = False
+                self.capture_armed = False
             def pointer(self): raise AssertionError("Wayland must not query the global pointer")
             def poll_crossing(self, motion, corner): return 1, self.point
-            def set_capture(self, enabled, corner=8): pass
+            def set_capture(self, enabled, corner=8): self.capture_armed = enabled
             def release(self): self.released = True
         self.agent.desktop = EventDesktop()
-        self.push(11); self.push(11.2)
+
+        def request(op, data, **options):
+            self.assertTrue(self.agent.desktop.released)
+            self.assertFalse(self.agent.desktop.capture_armed)
+            return send(op, data, **options)
+
+        send = self.agent.receiver.request
+        with patch.object(self.agent.receiver, "request", side_effect=request):
+            self.push(11); self.push(11.2)
         self.assertEqual(self.agent.receiver.commands[-1][0], Op.CROSS)
-        self.assertTrue(self.agent.desktop.released)
+
+    def test_wayland_disarms_as_soon_as_receiver_is_deselected(self):
+        desktop = self.agent.desktop
+        desktop.set_capture = Mock()
+        self.agent.receiver.s["active"] = False
+        with patch.object(self.agent.journal, "tick", side_effect=lambda _receiver:
+                          desktop.set_capture.assert_called_once_with(False)):
+            self.agent.step()
+
     def test_empty_wayland_geometry_does_not_upload_an_invalid_monitor_list(self):
         self.agent.desktop.set_capture = lambda enabled, corner=8: None
         self.agent.desktop.reason = "Wayland permission session ended"

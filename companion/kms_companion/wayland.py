@@ -1,9 +1,15 @@
 """Experimental Wayland desktop boundary; portal I/O stays off the HID worker."""
 import asyncio
 from concurrent.futures import CancelledError, TimeoutError as FutureTimeout
+import math
 import threading
+import time
 
 from .geometry import Rect, crossing
+
+
+EDGE_MOTION = ((-1, 0), (1, 0), (0, -1), (0, 1))
+CAPTURE_IDLE_TIMEOUT = .12
 
 
 def pointer_barriers(screens, corner):
@@ -54,6 +60,7 @@ class WaylandDesktop:
         self.portal = None
         self.thread = None
         self.capture = None
+        self.capture_deadline = 0
         self.armed = False
         self.corner = 8
         self.closed = False
@@ -75,7 +82,13 @@ class WaylandDesktop:
 
     def ready(self):
         with self.lock:
-            return self.available and bool(self.rects) and self.session_ready()
+            if not self.available or not self.rects:
+                return False
+        # A session check can wait on logind. Keep the capture lock available for release.
+        if not self.session_ready():
+            return False
+        with self.lock:
+            return self.available and bool(self.rects)
 
     def setup(self):
         with self.lock:
@@ -99,6 +112,10 @@ class WaylandDesktop:
                     self.available = True
                     self.reason = "Ready (Wayland experimental; desktop validation pending)"
                 while not self.closed and self.available:
+                    # HID or radio requests can block the worker while the compositor holds input.
+                    with self.lock:
+                        if self.capture and time.monotonic() >= self.capture_deadline:
+                            self.release()
                     await asyncio.sleep(.02)
             except asyncio.CancelledError:
                 pass
@@ -129,27 +146,41 @@ class WaylandDesktop:
 
     def activated(self, activation, barrier, point):
         with self.lock:
-            if self.armed and barrier in pointer_barriers(self.rects, self.corner):
-                direction, line = pointer_barriers(self.rects, self.corner)[barrier]
-                x, y = point
-                if direction < 2:
-                    x, y = line[0] - (direction == 1), max(line[1], min(line[3], round(y)))
-                else:
-                    x, y = max(line[0], min(line[2], round(x))), line[1] - (direction == 3)
-                self.capture = activation, direction, (x, y)
-                return
-        self.release(force=True)
+            if not self.armed or not self.available or barrier is None or point is None:
+                return False
+            direction, line = barrier
+            x, y = point
+            if not math.isfinite(x) or not math.isfinite(y):
+                return False
+            if direction < 2:
+                x, y = line[0] - (direction == 1), max(line[1], min(line[3], round(y)))
+            else:
+                x, y = max(line[0], min(line[2], round(x))), line[1] - (direction == 3)
+            if crossing(self.rects, (x, y), EDGE_MOTION[direction], self.corner) != direction:
+                return False
+            self.capture = activation, direction, (x, y)
+            self.capture_deadline = time.monotonic() + CAPTURE_IDLE_TIMEOUT
+            return True
+
+    def deactivated(self, activation):
+        with self.lock:
+            if self.capture and self.capture[0] == activation:
+                self.capture = None
 
     def poll_crossing(self, motion, corner):
+        if not self.ready():
+            return None
         with self.lock:
-            if not self.capture or not self.ready():
+            if self.capture is None:
                 return None
             _, direction, point = self.capture
             if (-motion[0], motion[0], -motion[1], motion[1])[direction] < 0:
                 self.release()
                 return None
-            actual = crossing(self.rects, point, motion, corner)
-            return (actual, point) if actual == direction else None
+            if crossing(self.rects, point, motion, corner) != direction:
+                return None
+            self.capture_deadline = time.monotonic() + CAPTURE_IDLE_TIMEOUT
+            return direction, point
 
     def _submit(self, coroutine):
         try:
@@ -163,6 +194,8 @@ class WaylandDesktop:
     def set_capture(self, enabled, corner=8):
         enabled = bool(enabled and self.ready())
         with self.lock:
+            if not enabled:
+                corner = self.corner
             if (enabled, corner) == (self.armed, self.corner):
                 return
             self.armed, self.corner = enabled, corner
@@ -171,12 +204,18 @@ class WaylandDesktop:
         if self.portal:
             self._submit(self.portal.set_capture(enabled, corner))
 
-    def release(self, force=False):
+    def wants_capture(self, corner):
         with self.lock:
-            captured = self.capture is not None
+            return self.available and self.armed and self.corner == corner
+
+    def release(self):
+        with self.lock:
+            if self.capture is None:
+                return
+            activation, _, _ = self.capture
             self.capture = None
-        if self.portal and (captured or force):
-            self._submit(self.portal.release())
+        if self.portal:
+            self._submit(self.portal.release(activation))
 
     def place(self, x, y):
         self.session.lock_checked = 0
