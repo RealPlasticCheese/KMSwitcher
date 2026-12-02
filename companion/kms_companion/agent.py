@@ -230,6 +230,8 @@ class Agent:
             return self.receiver.peers()
         if command == "select":
             self.parking_request = None
+            if hasattr(self.desktop, "set_capture"):
+                self.desktop.set_capture(False)
             self.receiver.request(Op.SELECT, words(args["slot"]))
             return {"selected": args["slot"]}
         if command == "preferences-get":
@@ -295,11 +297,13 @@ class Agent:
     def step(self):
         now = time.monotonic()
         s = self.receiver.status()
+        capture = getattr(self.desktop, "set_capture", None)
+        if capture and (not s["active"] or s["held"]):
+            capture(False)
         if now >= self.next_power:
             self.report_power(s)
         with self.power_lock:
             awake = self.power_state in (PowerState.UNKNOWN, PowerState.AWAKE)
-        capture = getattr(self.desktop, "set_capture", None)
         if not awake:
             if capture:
                 capture(False)
@@ -327,6 +331,8 @@ class Agent:
             self.cooldown, self.edge = now + .35, None
             self.last_active = s["active"]
         if self.desktop and s["event"] and s["event"] != self.last_event:
+            if capture:
+                capture(False)
             self.parking_request = None
             self.last_event = s["event"]
             ready = False
@@ -406,8 +412,6 @@ class Agent:
         if not fresh:
             if now - self.edge_motion_at > .12:
                 self.edge = None
-                if hasattr(self.desktop, "release"):
-                    self.desktop.release()
             return
         if hasattr(self.desktop, "poll_crossing"):
             event = self.desktop.poll_crossing((s["dx"], s["dy"]), self.config["corner"])
@@ -429,13 +433,12 @@ class Agent:
             self.edge = None
             self.cooldown = now + .5
             self.parking_request = None
-            try:
-                reply = self.receiver.request(Op.CROSS, words(s["generation"], direction, *local, self.geometry_version), timeout=.4)
-                if not capture:
-                    self.parking_request = (reply.id, identity, s["generation"])
-            finally:
-                if capture:
-                    self.desktop.release()
+            if capture:
+                self.desktop.release()
+                capture(False)
+            reply = self.receiver.request(Op.CROSS, words(s["generation"], direction, *local, self.geometry_version), timeout=.4)
+            if not capture:
+                self.parking_request = (reply.id, identity, s["generation"])
 
     def _disconnect_receiver(self):
         receiver, self.receiver = self.receiver, None
@@ -487,6 +490,8 @@ class Agent:
                 self.clipboard.disconnected()
                 self.stop_event.wait(.5)
             self.stop_event.wait(.005)
+        if hasattr(self.desktop, "set_capture"):
+            self.desktop.set_capture(False)
         if self.receiver:
             try:
                 # Stopping the helper is not a PC shutdown. Retain actual OS transition intent.

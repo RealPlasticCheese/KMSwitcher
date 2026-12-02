@@ -140,8 +140,11 @@ class WaylandPortal:
         self.streaming = set()
         self.cursor_changed = asyncio.Event()
         self.guard = asyncio.Lock()
+        self.kde = "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").casefold().split(":")
         self.armed = False
+        self.barriers = {}
         self.barrier_corner = None
+        self.accepted_barriers = {}
         self.zone_set = None
         self.tokens = {}
         self.closing = False
@@ -159,7 +162,7 @@ class WaylandPortal:
         return {key: self.connection.Variant(signature, value) for key, (signature, value) in values.items()}
 
     def fail(self, reason):
-        if not self.closing:
+        if not self.closing and self.failure is None:
             self.failure = reason
             self.desktop.failed(reason)
 
@@ -303,53 +306,93 @@ class WaylandPortal:
             self.fail("Wayland permission session ended; run setup again")
         elif interface == PREFIX + "InputCapture" and body and body[0] == self.capture:
             if member == "Activated":
-                self.activation = body[1].get("activation_id")
-                self.desktop.activated(self.activation, body[1].get("barrier_id"), body[1].get("cursor_position", (0, 0)))
+                activation = body[1].get("activation_id")
+                if activation is None:
+                    self.fail("Wayland did not identify the active input capture")
+                    return
+                self.activation = activation
+                barrier = self.barriers.get(body[1].get("barrier_id")) if self.armed else None
+                if not self.desktop.activated(activation, barrier, body[1].get("cursor_position")):
+                    asyncio.create_task(self.release(activation))
             elif member == "Deactivated":
-                self.activation = None
-                with self.desktop.lock:
-                    self.desktop.capture = None
+                activation = body[1].get("activation_id")
+                if activation == self.activation:
+                    self.activation = None
+                self.desktop.deactivated(activation)
             elif member == "Disabled":
                 self.armed = False
-                with self.desktop.lock:
-                    self.desktop.armed = False
+                self.desktop.deactivated(self.activation)
+                self.activation = None
             elif member == "ZonesChanged":
                 self.fail("Wayland display geometry changed; run setup again to rebuild sessions")
 
-    async def release(self):
-        if self.capture and self.activation is not None:
-            activation, self.activation = self.activation, None
+    async def release(self, activation):
+        if not self.closing and self.capture and self.activation == activation:
+            self.activation = None
             try:
                 await self.connection.call(PREFIX + "InputCapture", "Release", "oa{sv}",
                     [self.capture, self.variants(activation_id=("u", activation))])
             except (RuntimeError, OSError, asyncio.TimeoutError) as error:
                 self.fail(f"Wayland capture could not be released: {error}")
 
+    async def replace_barriers(self, candidates):
+        barriers = [self.variants(barrier_id=("u", identifier), position=("(iiii)", list(line)))
+                    for identifier, (_, line) in candidates.items()]
+        result = await self.connection.request("InputCapture", "SetPointerBarriers", "oa{sv}aa{sv}u",
+            [self.capture, {}, barriers, self.zone_set], timeout=2)
+        self.desktop.deactivated(self.activation)
+        self.activation = None
+        failed = result.get("failed_barriers", [])
+        return {identifier: barrier for identifier, barrier in candidates.items() if identifier not in failed}
+
+    async def disarm(self):
+        if not self.armed and self.activation is None:
+            return
+        self.armed = False
+        if self.kde:
+            # KDE can acknowledge Disable while leaving KWin armed. Replacing
+            # the barriers with an empty set suspends capture and removes the triggers.
+            self.barriers = await self.replace_barriers({})
+        else:
+            await self.connection.call(PREFIX + "InputCapture", "Disable", "oa{sv}", [self.capture, {}])
+            self.desktop.deactivated(self.activation)
+            self.activation = None
+
     async def set_capture(self, enabled, corner):
         async with self.guard:
+            if self.closing or self.failure or not self.capture:
+                return
             try:
                 if not enabled:
-                    await self.release()
-                    if self.armed:
-                        await self.connection.call(PREFIX + "InputCapture", "Disable", "oa{sv}", [self.capture, {}])
-                    self.armed = False
+                    await self.disarm()
                     return
-                if self.barrier_corner != corner:
-                    barriers = [self.variants(barrier_id=("u", identifier), position=("(iiii)", list(line)))
-                                for identifier, (_, line) in pointer_barriers(self.desktop.screens(), corner).items()]
-                    result = await self.connection.request("InputCapture", "SetPointerBarriers", "oa{sv}aa{sv}u",
-                        [self.capture, {}, barriers, self.zone_set], timeout=2)
-                    if result.get("failed_barriers"):
-                        raise RuntimeError("Wayland rejected one or more screen-edge barriers")
-                    self.barrier_corner = corner
-                if not self.armed:
+                if not self.desktop.wants_capture(corner):
+                    return
+                barrier_corner = 0 if self.kde else corner
+                if self.barrier_corner != barrier_corner:
+                    await self.disarm()
+                    screens = self.desktop.screens()
+                    candidates = pointer_barriers(screens, barrier_corner)
+                    accepted = await self.replace_barriers(candidates)
+                    if barrier_corner and accepted != candidates:
+                        accepted = await self.replace_barriers(pointer_barriers(screens, 0))
+                    if candidates and not accepted:
+                        raise RuntimeError("Wayland rejected all usable screen-edge barriers")
+                    self.barrier_corner = barrier_corner
+                    self.barriers = self.accepted_barriers = accepted
+                elif not self.barriers and self.accepted_barriers:
+                    self.barriers = await self.replace_barriers(self.accepted_barriers)
+                    if not self.barriers:
+                        raise RuntimeError("Wayland rejected all usable screen-edge barriers")
+                if self.barriers and not self.armed and not self.failure and self.desktop.wants_capture(corner):
                     await self.connection.call(PREFIX + "InputCapture", "Enable", "oa{sv}", [self.capture, {}])
-                self.armed = True
+                    self.armed = True
             except (RuntimeError, OSError, asyncio.TimeoutError) as error:
-                self.fail(str(error))
+                self.fail(str(error) or "Wayland screen-edge capture timed out")
 
     async def place(self, x, y):
-        await self.set_capture(False, self.desktop.corner)
+        # An arrival timeout must not cancel the release of local desktop input.
+        await asyncio.shield(self.set_capture(False, self.desktop.corner))
         target = next(((node, rect) for node, _, rect in self.streams if rect.contains(x, y)), None)
         if target is None or not self.desktop.ready():
             return False
@@ -374,6 +417,15 @@ class WaylandPortal:
 
     async def close(self):
         self.closing = True
+        # Tear down input capture before waiting for unrelated PipeWire processes.
+        if self.transport:
+            self.transport.close()
+        for session in reversed(self.sessions):
+            try:
+                await self.connection.call(PREFIX + "Session", "Close", path=session)
+            except (RuntimeError, OSError, asyncio.TimeoutError):
+                pass
+        self.connection.close()
         for task in self.readers:
             task.cancel()
         if self.readers:
@@ -389,11 +441,3 @@ class WaylandPortal:
                 except asyncio.TimeoutError:
                     process.kill()
                     await process.wait()
-        if self.transport:
-            self.transport.close()
-        for session in reversed(self.sessions):
-            try:
-                await self.connection.call(PREFIX + "Session", "Close", path=session)
-            except (RuntimeError, OSError, asyncio.TimeoutError):
-                pass
-        self.connection.close()

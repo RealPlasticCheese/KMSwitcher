@@ -4,9 +4,10 @@ import importlib.util
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from kms_companion.geometry import Rect
 from kms_companion.wayland import WaylandDesktop, pointer_barriers
@@ -27,7 +28,7 @@ class FakePortal:
     def __init__(self, desktop):
         self.desktop = desktop
         self.closed = False
-        self.releases = 0
+        self.releases = []
         self.placements = []
         self.accept = True
 
@@ -35,7 +36,7 @@ class FakePortal:
         self.desktop.set_screens([Rect(-100, 0, 100, 100)])
 
     async def close(self): self.closed = True
-    async def release(self): self.releases += 1
+    async def release(self, activation): self.releases.append(activation)
     async def set_capture(self, enabled, corner): pass
     async def place(self, x, y):
         self.placements.append((x, y))
@@ -75,15 +76,38 @@ class DesktopTests(unittest.TestCase):
     def test_captured_edge_is_used_without_a_global_pointer_query_and_reverse_motion_releases(self):
         desktop = self.make_desktop()
         desktop.set_capture(True, 8)
-        identifier = next(key for key, value in pointer_barriers(desktop.screens(), 8).items() if value[0] == 1)
-        desktop.activated(11, identifier, (30, 50))  # Fast motion overshoots the barrier.
+        barrier = next(edge for edge in pointer_barriers(desktop.screens(), 8).values() if edge[0] == 1)
+        desktop.activated(11, barrier, (30, 50))  # Fast motion overshoots the barrier.
         self.assertEqual(desktop.poll_crossing((5, 0), 8), (1, (-1, 50)))
         self.assertIsNone(desktop.poll_crossing((-1, 0), 8))
-        self.wait_until(lambda: desktop.portal.releases > 0)
+        self.wait_until(lambda: desktop.portal.releases == [11])
         self.assertIsNone(desktop.capture)
         desktop.failed("Permission revoked")
         self.assertFalse(desktop.ready())
         self.assertIsNone(desktop.poll_crossing((5, 0), 8))
+
+    def test_idle_capture_expires_while_the_worker_waits_for_session_status(self):
+        desktop = self.make_desktop()
+        desktop.set_capture(True, 8)
+        barrier = next(edge for edge in pointer_barriers(desktop.screens(), 0).values() if edge[0] == 1)
+        self.assertTrue(desktop.activated(12, barrier, (0, 50)))
+        checking, unblock = threading.Event(), threading.Event()
+
+        def slow_session_check():
+            checking.set()
+            return unblock.wait(2)
+
+        desktop.session_ready = slow_session_check
+        worker = threading.Thread(target=desktop.poll_crossing, args=((1, 0), 8))
+        worker.start()
+        try:
+            self.assertTrue(checking.wait(1))
+            self.wait_until(lambda: desktop.portal.releases == [12])
+            self.assertIsNone(desktop.capture)
+            self.assertTrue(worker.is_alive())
+        finally:
+            unblock.set()
+            worker.join(2)
 
     def test_stopping_during_a_permission_prompt_cancels_setup(self):
         class WaitingPortal(FakePortal):
@@ -114,19 +138,90 @@ class DesktopTests(unittest.TestCase):
 @unittest.skipUnless(importlib.util.find_spec("dbus_next"), "Optional Linux D-Bus dependency not installed")
 class PortalTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from kms_companion.wayland_portal import WaylandPortal
+        from kms_companion.wayland_portal import PREFIX, WaylandPortal
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.desktop = WaylandDesktop(directory=self.directory.name, session_ready=lambda: True)
         self.desktop.set_screens([Rect(-200, -100, 200, 100)])
         self.desktop.available = True
         self.portal = WaylandPortal(self.desktop)
+        self.capture_interface = PREFIX + "InputCapture"
+        self.portal.capture = "/test/capture"
+        self.portal.zone_set = 17
         self.portal.streams = [(42, {}, self.desktop.screens()[0])]
         self.portal.remote = "/test/remote"
         self.calls = []
         async def call(*args, **kwargs):
             self.calls.append(args)
         self.portal.connection.call = call
+
+    async def test_kde_clears_and_rearms_full_edges_with_corner_exclusion_enabled(self):
+        self.portal.kde = True
+        # The compositor rejects one of the partial outer edges between offset monitors.
+        self.desktop.set_screens([Rect(-100, 100, 100, 100), Rect(0, 0, 200, 200)])
+        candidates = pointer_barriers(self.desktop.screens(), 0)
+        rejected = next(key for key, edge in candidates.items() if edge == (0, (0, 0, 0, 99)))
+        self.portal.connection.request = AsyncMock(side_effect=[
+            {"failed_barriers": [rejected]}, {}, {},
+        ])
+
+        self.desktop.set_capture(True, 8)
+        await self.portal.set_capture(True, 8)
+        accepted = {key: edge for key, edge in candidates.items() if key != rejected}
+        self.assertEqual(self.portal.barriers, accepted)
+        self.desktop.set_capture(False)
+        await self.portal.set_capture(False, 8)
+        self.assertFalse(self.portal.armed)
+        self.assertEqual(self.portal.barriers, {})
+        self.desktop.set_capture(True, 8)
+        await self.portal.set_capture(True, 8)
+        self.assertTrue(self.portal.armed)
+        self.assertEqual(self.portal.barriers, accepted)
+
+        requests = self.portal.connection.request.call_args_list
+        self.assertEqual([request.args[1] for request in requests], ["SetPointerBarriers"] * 3)
+        offered = [{b["barrier_id"].value: tuple(b["position"].value) for b in request.args[3][2]}
+                   for request in requests]
+        self.assertEqual(offered, [
+            {key: edge[1] for key, edge in candidates.items()}, {},
+            {key: edge[1] for key, edge in accepted.items()},
+        ])
+        self.assertEqual([call[1] for call in self.calls], ["Enable", "Enable"])
+
+    async def test_kde_corner_is_released_and_an_old_signal_cannot_cancel_the_next_crossing(self):
+        self.portal.kde = True
+        self.portal.connection.request = AsyncMock(return_value={})
+        self.desktop.set_capture(True, 8)
+        await self.portal.set_capture(True, 8)
+        right = next(key for key, edge in self.portal.barriers.items() if edge[0] == 1)
+
+        def signal(member, **options):
+            self.portal.signal("/portal", self.capture_interface, member, [self.portal.capture, options])
+
+        signal("Activated", activation_id=9, barrier_id=right, cursor_position=(0, -98))
+        await asyncio.sleep(0)
+        self.assertIsNone(self.desktop.capture)
+        self.assertEqual(self.calls[-1][1], "Release")
+        self.assertEqual(self.calls[-1][-1][1]["activation_id"].value, 9)
+
+        signal("Activated", activation_id=10, barrier_id=right, cursor_position=(0, -50))
+        signal("Deactivated", activation_id=9)
+        await self.portal.release(9)
+        self.assertEqual(self.portal.activation, 10)
+        self.assertEqual(self.desktop.poll_crossing((3, 0), 8), (1, (-1, -50)))
+
+    async def test_gnome_disarms_without_replacing_configured_barriers(self):
+        self.portal.kde = False
+        self.portal.connection.request = AsyncMock(return_value={})
+        self.desktop.set_capture(True, 8)
+        await self.portal.set_capture(True, 8)
+        self.assertEqual(self.portal.barriers, pointer_barriers(self.desktop.screens(), 8))
+        self.desktop.set_capture(False)
+        await self.portal.set_capture(False, 8)
+        self.desktop.set_capture(True, 8)
+        await self.portal.set_capture(True, 8)
+        self.portal.connection.request.assert_awaited_once()
+        self.assertEqual([call[1] for call in self.calls], ["Enable", "Disable", "Enable"])
 
     async def test_placement_requires_fresh_matching_cursor_metadata(self):
         self.portal.cursor[42] = (-150, -50, time.monotonic() - 1)

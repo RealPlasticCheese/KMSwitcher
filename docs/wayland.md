@@ -52,12 +52,16 @@ install or replace a compositor.
 
 ## Handoff behavior
 
-Capture barriers follow exposed screen edges, including the exposed portions of
-offset monitors. Internal monitor seams do not switch computers. Edge pressure,
-corner exclusion, held-key suppression and the switching cooldown still apply.
+Capture barriers follow exposed screen edges. KDE Plasma requires barriers that
+span a full monitor edge, so partially exposed edges on offset monitors may be
+unavailable. On KDE, the companion immediately releases a capture inside the
+configured corner exclusion. Edge pressure, held-key suppression and the
+switching cooldown also apply.
+
 The companion arms capture only while its receiver is selected and automatic
-switching is enabled. It releases capture on cancellation, inactivity, a handoff
-attempt, USB disconnection, locking, disabling switching, or shutdown.
+switching is enabled. It releases capture on cancellation or inactivity and
+disarms before a handoff or when the receiver is deselected. On KDE, the default
+shortcut for releasing active capture is **Meta+Shift+Esc**.
 
 On arrival, the companion requests the destination position and checks cursor
 metadata from the authorized screen stream. A matching coordinate must be
