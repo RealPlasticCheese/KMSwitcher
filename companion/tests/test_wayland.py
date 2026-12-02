@@ -7,8 +7,9 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from kms_companion.geometry import Rect
 from kms_companion.wayland import WaylandDesktop, pointer_barriers
@@ -36,8 +37,10 @@ class FakePortal:
     async def start(self, restoring=False):
         self.restoring = restoring
         self.desktop.set_screens([Rect(-100, 0, 100, 100)])
+        self.desktop.set_switching_status("granted", "Ready")
 
     async def close(self): self.closed = True
+    async def refresh_display(self): pass
     async def release(self, activation): self.releases.append(activation)
     async def set_capture(self, enabled, corner): pass
     async def place(self, x, y):
@@ -105,6 +108,18 @@ class DesktopTests(unittest.TestCase):
                 desktop.restore()
                 self.assertIsNone(desktop.thread)
                 self.assertEqual(desktop.setup_state, "required")
+
+    def test_manual_reconnect_reuses_the_running_portal_when_it_is_tracking_screens(self):
+        desktop = self.make_desktop()
+        thread = desktop.thread
+        portal = desktop.portal
+        reconnect = threading.Event()
+        portal.request_reconnect = reconnect.set
+        desktop.set_switching_status("reconnect", "Pointer-control permission is required")
+        desktop.setup()
+        self.assertTrue(reconnect.wait(1))
+        self.assertIs(desktop.thread, thread)
+        self.assertEqual(desktop.setup_state, "requesting")
 
     def test_captured_edge_is_used_without_a_global_pointer_query_and_reverse_motion_releases(self):
         desktop = self.make_desktop()
@@ -182,7 +197,12 @@ class PortalTests(unittest.IsolatedAsyncioTestCase):
         self.portal.capture = "/test/capture"
         self.portal.zone_set = 17
         self.portal.streams = [(42, {}, self.desktop.screens()[0])]
+        self.portal.streaming.add(42)
         self.portal.remote = "/test/remote"
+        self.addAsyncCleanup(self.portal.close)
+        settle_time = patch("kms_companion.wayland_portal.DISPLAY_SETTLE_TIME", 0)
+        settle_time.start()
+        self.addCleanup(settle_time.stop)
         self.calls = []
         async def call(*args, **kwargs):
             self.calls.append(args)
@@ -312,16 +332,143 @@ class PortalTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.portal.place(10, 10))
         self.assertEqual(self.calls, [])
 
-    async def test_monitor_changes_and_permission_revocation_withdraw_readiness(self):
+    def signal_zones_changed(self):
+        self.portal.signal("/portal", self.capture_interface, "ZonesChanged", [self.portal.capture, {}])
+
+    async def test_lid_open_publishes_new_zones_before_rebuilding_kde_streams(self):
+        self.portal.kde = True
+        self.portal.remote_version = 2
+        self.portal.save_token("remote", {"restore_token": "saved-remote"})
+        self.portal.cursor[42] = (-150, -50, time.monotonic())
+        screens = [Rect(-200, -100, 200, 100), Rect(0, -100, 120, 80)]
+        streams = [(51, {"position": (-200, -100), "size": (200, 100)}),
+                   (52, {"position": (0, -100), "size": (120, 80)})]
+        pending = asyncio.Event()
+        permit = asyncio.Event()
+        async def request(_interface, method, _signature, body, **_kwargs):
+            if method == "GetZones":
+                self.assertEqual(body[0], "/test/capture")
+                return {"zone_set": 18, "zones": [(r.width, r.height, r.x, r.y) for r in screens]}
+            if method == "SetPointerBarriers":
+                self.assertEqual(body[3], 18)
+            if method == "CreateSession":
+                return {"session_handle": "/test/new_remote"}
+            if method == "SelectDevices":
+                self.assertEqual(body[1]["restore_token"].value, "saved-remote")
+            if method == "Start":
+                pending.set()
+                await permit.wait()
+                return {"devices": 2, "streams": streams, "restore_token": "new-token"}
+            return {}
+        self.portal.connection.request = AsyncMock(side_effect=request)
+
+        self.portal.transport = SimpleNamespace(connected=True, error=None, close=Mock())
+        self.portal.helper = Path("/test/cursor-helper")
+        async def call(interface, method, *args, **kwargs):
+            if method == "OpenPipeWireRemote":
+                self.assertEqual(args[-1][0], "/test/new_remote")
+                return SimpleNamespace(unix_fds=[os.open(os.devnull, os.O_RDONLY)], body=[0])
+            self.calls.append((interface, method, args, kwargs))
+        self.portal.connection.call = call
+        async def open_cursor(*_args, **_kwargs):
+            stdout = asyncio.StreamReader()
+            stdout.feed_data(b'{"stream":true}\n')
+            return SimpleNamespace(stdout=stdout, returncode=None, terminate=stdout.feed_eof,
+                                   wait=AsyncMock(return_value=0))
+
         from kms_companion.wayland_portal import PREFIX
-        self.portal.capture = "/test/capture"
-        self.portal.sessions = [self.portal.remote, self.portal.capture]
-        self.portal.signal("/portal", PREFIX + "InputCapture", "ZonesChanged", [self.portal.capture, {}])
+        self.portal.signal(self.portal.remote, PREFIX + "Session", "Closed", [])
+        self.signal_zones_changed()
         self.assertFalse(self.desktop.ready())
-        self.assertIn("geometry changed", self.desktop.reason)
-        self.desktop.available = True
+        with patch("kms_companion.wayland_portal.asyncio.create_subprocess_exec", side_effect=open_cursor):
+            refresh = asyncio.create_task(self.portal.refresh_display())
+            try:
+                await asyncio.wait_for(pending.wait(), 1)
+                self.assertEqual(self.desktop.screens(), screens)
+                self.assertFalse(self.desktop.ready())
+                self.assertFalse(await self.portal.place(50, -50))
+            finally:
+                permit.set()
+                await refresh
+        self.assertTrue(self.desktop.ready())
+        self.assertEqual(self.portal.zone_set, 18)
+        self.assertEqual(self.portal.streaming, {51, 52})
+        self.assertEqual(self.portal.cursor, {})
+        self.assertEqual(self.desktop.load_restore_tokens(), {"remote": "new-token"})
+        self.desktop.set_capture(True, 8)
+        await self.portal.set_capture(True, 8)
+        self.assertTrue(self.portal.armed)
+        self.assertEqual(self.portal.barriers, pointer_barriers(screens, 0))
+
+    async def test_lid_open_and_close_update_layout_without_a_saved_pointer_grant(self):
+        original = self.desktop.screens()[0]
+        internal = Rect(0, -100, 120, 80)
+        self.portal.connection.request = AsyncMock(side_effect=[
+            {"zone_set": 18, "zones": [(200, 100, -200, -100), (120, 80, 0, -100)]}, {},
+            {"zone_set": 19, "zones": [(200, 100, -200, -100)]}, {},
+        ])
+        for expected in ([original, internal], [original]):
+            self.signal_zones_changed()
+            await self.portal.refresh_display()
+            self.assertEqual(self.desktop.screens(), expected)
+            self.assertEqual(self.desktop.setup_state, "reconnect")
+            self.assertFalse(self.desktop.ready())
+        self.assertEqual([call.args[1] for call in self.portal.connection.request.await_args_list],
+                         ["GetZones", "SetPointerBarriers"] * 2)
+
+    async def test_new_zone_change_cancels_a_pending_remote_request(self):
+        self.portal.remote_version = 2
+        self.portal.save_token("remote", {"restore_token": "saved-remote"})
+        self.portal.connection.request = AsyncMock(side_effect=[
+            {"zone_set": 18, "zones": [(200, 100, -200, -100), (120, 80, 0, -100)]}, {},
+            {"zone_set": 19, "zones": [(200, 100, -200, -100)]}, {},
+        ])
+        pending = asyncio.Event()
+        async def wait_for_permission():
+            self.portal.remote = "/test/pending_remote"
+            pending.set()
+            await asyncio.Future()
+        self.portal.start_remote = AsyncMock(side_effect=wait_for_permission)
+
+        self.signal_zones_changed()
+        refresh = asyncio.create_task(self.portal.refresh_display())
+        try:
+            await asyncio.wait_for(pending.wait(), 1)
+            self.signal_zones_changed()
+            await asyncio.wait_for(refresh, 1)
+        finally:
+            if not refresh.done():
+                refresh.cancel()
+                await asyncio.gather(refresh, return_exceptions=True)
+        self.portal.save_token("remote", {})
+        await self.portal.refresh_display()
+        self.assertEqual(self.desktop.screens(), [Rect(-200, -100, 200, 100)])
+        self.assertFalse(self.desktop.ready())
+
+    async def test_an_incomplete_restored_stream_set_keeps_the_new_layout_and_requires_reconnect(self):
+        self.portal.remote_version = 2
+        self.portal.save_token("remote", {"restore_token": "saved-remote"})
+        self.portal.connection.request = AsyncMock(side_effect=[
+            {"zone_set": 18, "zones": [(200, 100, -200, -100), (120, 80, 0, -100)]}, {},
+        ])
+        self.portal.start_remote = AsyncMock(return_value=[(51, {"position": (-200, -100), "size": (200, 100)})])
+        self.signal_zones_changed()
+        await self.portal.refresh_display()
+
+        self.assertEqual(self.desktop.screens(), [Rect(-200, -100, 200, 100), Rect(0, -100, 120, 80)])
+        self.assertFalse(self.desktop.ready())
+        self.assertEqual(self.desktop.setup_state, "reconnect")
+        self.assertNotIn("remote", self.desktop.load_restore_tokens())
+
+    async def test_remote_revocation_without_a_display_change_requires_setup(self):
+        from kms_companion.wayland_portal import PREFIX
+        self.portal.start_remote = AsyncMock()
         self.portal.signal(self.portal.remote, PREFIX + "Session", "Closed", [])
         self.assertFalse(self.desktop.ready())
+        await self.portal.refresh_display()
+        self.assertEqual(self.desktop.setup_state, "reconnect")
+        self.assertTrue(self.desktop.session_failed)
+        self.portal.start_remote.assert_not_awaited()
 
     async def test_restore_tokens_are_rotated_and_not_saved_when_portal_declines_persistence(self):
         self.portal.save_token("remote", {"restore_token": "one"})

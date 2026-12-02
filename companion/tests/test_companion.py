@@ -240,6 +240,24 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.agent.screens, [])
         self.assertNotEqual(self.agent.receiver.geometries[-1][0], [])
         self.assertEqual(self.agent.receiver.heartbeats[-1], (True, False))
+
+    def test_wayland_reports_lid_geometry_while_pointer_verification_is_unavailable(self):
+        from kms_companion.wayland import WaylandDesktop
+        desktop = WaylandDesktop(self.directory.name, session_ready=lambda: True)
+        self.agent.desktop = desktop
+        desktop.restore_attempted = True
+        desktop.set_switching_status("restoring", "Updating the Wayland display layout")
+        desktop.set_screens([Rect(-200, -100, 200, 100), Rect(0, -100, 120, 80)])
+
+        previous_version = self.agent.geometry_version
+        self.agent.next_screens = 0
+        self.agent.step()
+        reported, version = self.agent.receiver.geometries[-1]
+        self.assertEqual(reported, [Rect(0, 0, 200, 100), Rect(200, 0, 120, 80)])
+        self.assertNotEqual(version, previous_version)
+        self.assertEqual(self.agent.receiver.heartbeats[-1], (True, False))
+        self.assertEqual(self.agent.status()["screens"], [r.as_dict() for r in reported])
+
     def test_unconfirmed_arrival_sends_failure_to_the_controller(self):
         self.agent.desktop.place = lambda x, y: False
         self.agent.receiver.s.update(event=123, event_x=2, event_y=50, event_geometry=self.agent.geometry_version)

@@ -83,11 +83,17 @@ layout** reuses these permissions to move the source pointer after a confirmed
 handoff. The companion skips parking if it cannot observe the source pointer
 or the pointer moves during confirmation.
 
-If permission is revoked, a portal or verification stream disconnects, or monitor
-geometry changes, the companion withdraws desktop readiness and closes its
-sessions. Use **Reconnect Wayland switching** to rebuild them after a display
-change or lost session. Desktops whose frame timestamps cannot establish fresh
-monotonic cursor feedback cannot confirm arrivals.
+When monitors are added, removed, or rearranged, the companion updates the desk
+layout from the new capture zones. Switching pauses while the companion refreshes
+the edge barriers and rebuilds the cursor-verification streams as needed. It
+uses the saved pointer-control grant to reconnect. If the grant needs renewal,
+use **Reconnect Wayland switching** in **Desk layout**. The layout keeps updating
+while the input-capture session is open.
+
+If a permission session is revoked, the portal restarts, or a verification
+stream disconnects outside a display change, use **Reconnect Wayland switching**
+to rebuild the sessions. Arrival confirmation requires fresh monotonic cursor
+feedback.
 
 ## Validation status
 
