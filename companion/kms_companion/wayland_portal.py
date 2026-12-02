@@ -15,6 +15,7 @@ from .wayland import pointer_barriers
 DESTINATION = "org.freedesktop.portal.Desktop"
 PATH = "/org/freedesktop/portal/desktop"
 PREFIX = "org.freedesktop.portal."
+DISPLAY_SETTLE_TIME = .2
 
 
 class PortalError(RuntimeError):
@@ -133,8 +134,8 @@ class WaylandPortal:
     def __init__(self, desktop):
         self.desktop = desktop
         self.connection = PortalConnection(self.signal)
-        self.sessions = []
         self.remote = self.capture = None
+        self.remote_version = 0
         self.activation = None
         self.transport = None
         self.processes = []
@@ -150,6 +151,10 @@ class WaylandPortal:
         self.barrier_corner = None
         self.accepted_barriers = {}
         self.zone_set = None
+        self.zones_dirty = False
+        self.remote_error = None
+        self.reconnect_requested = False
+        self.remote_request = None
         self.closing = False
         self.failure = None
         self.token_file = desktop.token_file
@@ -161,6 +166,8 @@ class WaylandPortal:
     def fail(self, reason):
         if not self.closing and self.failure is None:
             self.failure = reason
+            if self.remote_request and self.remote:
+                self.remote_request.cancel()
             self.desktop.failed(reason)
 
     async def probe(self):
@@ -213,21 +220,45 @@ class WaylandPortal:
         properties, missing = await self.probe()
         if missing:
             raise RuntimeError("Wayland desktop missing required support: " + ", ".join(missing))
-        remote_version = properties["RemoteDesktop"].get("version", 0)
+        self.remote_version = properties["RemoteDesktop"].get("version", 0)
         capture_version = properties["InputCapture"].get("version", 0)
-        if restoring and (min(remote_version, capture_version) < 2 or not all(
+        if restoring and (min(self.remote_version, capture_version) < 2 or not all(
                 isinstance(self.tokens.get(name), str) and self.tokens[name] for name in ("remote", "capture"))):
             raise RuntimeError("Wayland permissions need to be renewed in Desk layout")
         from .wayland_ei import CaptureTransport
         self.transport = CaptureTransport(self.fail)
-        helper = Path(__file__).with_name("kms-wayland-cursor")
-        if not helper.is_file():
+        self.helper = Path(__file__).with_name("kms-wayland-cursor")
+        if not self.helper.is_file():
             raise RuntimeError("Wayland cursor verifier is missing; build scripts/build-wayland-helper.py into companion/kms_companion/kms-wayland-cursor")
+        if capture_version >= 2:
+            reply = await self.connection.call(PREFIX + "InputCapture", "CreateSession2", "a{sv}",
+                [self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)))])
+            self.capture = unpack(reply.body[0])["session_handle"]
+            options = self.restore_options("capture")
+            options.update(self.variants(capabilities=("u", 2)))
+            result = await self.start_permission("InputCapture", self.capture, options, "capture")
+        else:
+            result = await self.connection.request("InputCapture", "CreateSession", "sa{sv}",
+                ["", self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)), capabilities=("u", 2))])
+            self.capture = result["session_handle"]
+        if not result.get("capabilities", 0) & 2:
+            raise RuntimeError("Wayland edge-capture permission was not granted")
+        screens = await self.get_screens()
+        if self.failure:
+            raise RuntimeError(self.failure)
+        self.desktop.set_screens(screens)
+        reply = await self.connection.call(PREFIX + "InputCapture", "ConnectToEIS", "oa{sv}", [self.capture, {}])
+        self.transport.connect(reply.unix_fds[reply.body[0]])
+        self.request_reconnect()
+
+    async def start_remote(self):
         result = await self.connection.request("RemoteDesktop", "CreateSession", "a{sv}",
             [self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)))])
-        self.remote = result["session_handle"]; self.sessions.append(self.remote)
+        self.remote = result["session_handle"]
+        if self.zones_dirty or self.failure:
+            return []
         options = self.variants(types=("u", 2))
-        if remote_version >= 2:
+        if self.remote_version >= 2:
             options.update(self.restore_options("remote"))
         await self.connection.request("RemoteDesktop", "SelectDevices", "oa{sv}", [self.remote, options])
         await self.connection.request("ScreenCast", "SelectSources", "oa{sv}",
@@ -235,26 +266,16 @@ class WaylandPortal:
         result = await self.start_permission("RemoteDesktop", self.remote, {}, "remote")
         if not result.get("devices", 0) & 2:
             raise RuntimeError("Wayland pointer-control permission was not granted")
-        self.streams = result.get("streams", [])
-        if capture_version >= 2:
-            reply = await self.connection.call(PREFIX + "InputCapture", "CreateSession2", "a{sv}",
-                [self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)))])
-            self.capture = unpack(reply.body[0])["session_handle"]; self.sessions.append(self.capture)
-            options = self.restore_options("capture")
-            options.update(self.variants(capabilities=("u", 2)))
-            result = await self.start_permission("InputCapture", self.capture, options, "capture")
-        else:
-            result = await self.connection.request("InputCapture", "CreateSession", "sa{sv}",
-                ["", self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)), capabilities=("u", 2))])
-            self.capture = result["session_handle"]; self.sessions.append(self.capture)
-        if not result.get("capabilities", 0) & 2:
-            raise RuntimeError("Wayland edge-capture permission was not granted")
-        zones = await self.connection.request("InputCapture", "GetZones", "oa{sv}", [self.capture, {}])
-        screens = [Rect(x, y, w, h) for w, h, x, y in zones["zones"]]
+        return result.get("streams", [])
+
+    async def get_screens(self):
+        zones = await self.connection.request("InputCapture", "GetZones", "oa{sv}", [self.capture, {}], timeout=2)
         self.zone_set = zones["zone_set"]
-        self.desktop.set_screens(screens)
+        return [Rect(x, y, w, h) for w, h, x, y in zones["zones"]]
+
+    async def start_streams(self, streams, screens):
         mapped = []
-        for node, info in self.streams:
+        for node, info in streams:
             if "position" not in info or "size" not in info or info.get("source_type", 1) != 1:
                 raise RuntimeError("Wayland screen streams must provide monitor position and logical size")
             rect = Rect(*info["position"], *info["size"])
@@ -268,14 +289,14 @@ class WaylandPortal:
                 self.save_token("remote", {})
             raise RuntimeError("Select every monitor so Wayland can verify pointer arrival across the desktop")
         self.streams = mapped
-        reply = await self.connection.call(PREFIX + "InputCapture", "ConnectToEIS", "oa{sv}", [self.capture, {}])
-        self.transport.connect(reply.unix_fds[reply.body[0]])
         for node, info, rect in self.streams:
+            if self.zones_dirty or self.remote_error or self.failure:
+                return
             reply = await self.connection.call(PREFIX + "ScreenCast", "OpenPipeWireRemote", "oa{sv}", [self.remote, {}])
             fd = reply.unix_fds[reply.body[0]]
             try:
                 target = f"serial:{info['pipewire-serial']}" if "pipewire-serial" in info else str(node)
-                process = await asyncio.create_subprocess_exec(str(helper), str(fd), target,
+                process = await asyncio.create_subprocess_exec(str(self.helper), str(fd), target,
                     pass_fds=(fd,), env=_system_environment(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
             finally:
                 os.close(fd)
@@ -283,12 +304,103 @@ class WaylandPortal:
             self.readers.append(asyncio.create_task(self.read_cursor(process, node, rect)))
         deadline = time.monotonic() + 5
         while len(self.streaming) != len(mapped) or not self.transport.connected:
+            if self.zones_dirty or self.remote_error:
+                return
             if (time.monotonic() > deadline or self.transport.error or self.failure
                     or any(p.returncode is not None for p in self.processes)):
                 raise RuntimeError("Wayland cursor-verification streams did not start")
             await asyncio.sleep(.02)
         if self.failure:
             raise RuntimeError(self.failure)
+
+    def suspend_switching(self, reason):
+        self.desktop.set_switching_status("restoring", reason)
+        self.cursor_changed.set()
+        if self.activation is not None:
+            asyncio.create_task(self.release(self.activation))
+
+    def resume_switching(self):
+        if not (self.zones_dirty or self.remote_error or self.failure):
+            self.desktop.set_switching_status("granted", "Ready (Wayland experimental; desktop validation pending)")
+
+    def stream_failed(self, reason):
+        if not (self.closing or self.failure or self.remote_error):
+            self.remote_error = reason
+            self.suspend_switching(reason)
+
+    def request_reconnect(self):
+        self.reconnect_requested = True
+
+    async def refresh_display(self):
+        if not (self.zones_dirty or self.remote_error or self.reconnect_requested):
+            return
+        if self.zones_dirty or self.remote_error:
+            # Lid changes may invalidate several zones and disconnect a stream first.
+            await asyncio.sleep(DISPLAY_SETTLE_TIME)
+        if self.failure:
+            return
+        if self.remote_error and not self.zones_dirty:
+            self.fail(self.remote_error)
+            return
+        if self.zones_dirty:
+            async with self.guard:
+                self.zones_dirty = False
+                try:
+                    screens = await self.get_screens()
+                    if self.zones_dirty or self.failure:
+                        return
+                    self.desktop.set_screens(screens)
+                    await self.replace_barriers({})
+                except (RuntimeError, OSError, asyncio.TimeoutError):
+                    if self.zones_dirty:
+                        return
+                    raise
+                self.armed = False
+                self.barrier_corner = None
+                self.barriers = self.accepted_barriers = {}
+
+        if self.zones_dirty or self.failure:
+            return
+        screens = self.desktop.screens()
+        if (not self.remote_error and len(self.streaming) == len(screens) and self.streams
+                and {rect for _, _, rect in self.streams} == set(screens)):
+            self.reconnect_requested = False
+            self.resume_switching()
+            return
+        await self.close_remote()
+        if self.zones_dirty or self.failure:
+            return
+        if not screens:
+            self.desktop.set_switching_status("restoring", "Waiting for a Wayland display")
+            self.reconnect_requested = False
+            return
+        token = self.tokens.get("remote")
+        if not self.reconnect_requested and not (self.remote_version >= 2 and isinstance(token, str) and token):
+            self.desktop.set_switching_status("reconnect", "Reconnect Wayland switching to verify the new display layout")
+            return
+
+        reconnect_requested, self.reconnect_requested = self.reconnect_requested, False
+        try:
+            # A permission prompt for the old outputs can outlive another lid change.
+            self.remote_request = asyncio.create_task(self.start_remote())
+            try:
+                await asyncio.gather(self.remote_request, return_exceptions=True)
+                if self.remote_request.cancelled():
+                    self.reconnect_requested = reconnect_requested
+                    return
+                streams = self.remote_request.result()
+            finally:
+                self.remote_request = None
+            if not self.zones_dirty and not self.remote_error:
+                await self.start_streams(streams, screens)
+            if self.remote_error:
+                raise RuntimeError(self.remote_error)
+        except (RuntimeError, OSError, asyncio.TimeoutError) as error:
+            await self.close_remote()
+            if not (self.zones_dirty or self.failure):
+                self.desktop.set_switching_status("reconnect", str(error) or "Wayland display reconnect timed out")
+            return
+        self.resume_switching()
 
     async def read_cursor(self, process, node, rect):
         try:
@@ -307,17 +419,20 @@ class WaylandPortal:
                     self.cursor[node] = (rect.x + event["x"] * rect.width,
                                          rect.y + event["y"] * rect.height, captured)
                 self.cursor_changed.set()
-            self.fail("Wayland cursor-verification stream disconnected; run setup again")
+            self.stream_failed("Wayland cursor-verification stream disconnected; run setup again")
         except (TypeError, ValueError, OSError) as error:
-            self.fail(f"Wayland cursor metadata failed: {error}")
+            self.stream_failed(f"Wayland cursor metadata failed: {error}")
 
     def signal(self, path, interface, member, body):
-        if self.closing:
+        if self.closing or self.failure:
             return
         if interface == PREFIX + "Session" and member == "OwnerLost":
             self.fail("Wayland desktop portal restarted; run setup again")
-        elif interface == PREFIX + "Session" and member == "Closed" and path in self.sessions:
-            self.fail("Wayland permission session ended; run setup again")
+        elif interface == PREFIX + "Session" and member == "Closed":
+            if path == self.capture:
+                self.fail("Wayland permission session ended; run setup again")
+            elif path == self.remote:
+                self.stream_failed("Wayland pointer-control session ended. Reconnect Wayland switching in Desk layout.")
         elif interface == PREFIX + "InputCapture" and body and body[0] == self.capture:
             if member == "Activated":
                 activation = body[1].get("activation_id")
@@ -338,16 +453,22 @@ class WaylandPortal:
                 self.desktop.deactivated(self.activation)
                 self.activation = None
             elif member == "ZonesChanged":
-                self.fail("Wayland display geometry changed; run setup again to rebuild sessions")
+                if not self.zones_dirty and self.remote_request and self.remote:
+                    self.remote_request.cancel()
+                self.zones_dirty = True
+                self.cursor.clear()
+                self.suspend_switching("Updating the Wayland display layout")
 
     async def release(self, activation):
         if not self.closing and self.capture and self.activation == activation:
             self.activation = None
+            zone_set = self.zone_set
             try:
                 await self.connection.call(PREFIX + "InputCapture", "Release", "oa{sv}",
                     [self.capture, self.variants(activation_id=("u", activation))])
             except (RuntimeError, OSError, asyncio.TimeoutError) as error:
-                self.fail(f"Wayland capture could not be released: {error}")
+                if self.desktop.available and self.zone_set == zone_set:
+                    self.fail(f"Wayland capture could not be released: {error}")
 
     async def replace_barriers(self, candidates):
         barriers = [self.variants(barrier_id=("u", identifier), position=("(iiii)", list(line)))
@@ -374,7 +495,7 @@ class WaylandPortal:
 
     async def set_capture(self, enabled, corner):
         async with self.guard:
-            if self.closing or self.failure or not self.capture:
+            if self.closing or self.failure or self.zones_dirty or not self.capture:
                 return
             try:
                 if not enabled:
@@ -402,7 +523,8 @@ class WaylandPortal:
                     await self.connection.call(PREFIX + "InputCapture", "Enable", "oa{sv}", [self.capture, {}])
                     self.armed = True
             except (RuntimeError, OSError, asyncio.TimeoutError) as error:
-                self.fail(str(error) or "Wayland screen-edge capture timed out")
+                if not self.zones_dirty:
+                    self.fail(str(error) or "Wayland screen-edge capture timed out")
 
     async def place(self, x, y):
         # An arrival timeout must not cancel the release of local desktop input.
@@ -432,7 +554,7 @@ class WaylandPortal:
     async def parking_pointer(self):
         # Releasing capture may leave the cursor hidden in the stream until its next frame.
         deadline = time.monotonic() + .07
-        while not self.closing and not self.failure:
+        while not (self.closing or self.failure or self.zones_dirty or self.remote_error):
             now = time.monotonic()
             latest = max(self.cursor.values(), key=lambda sample: sample[2], default=None)
             # The pointer can be stationary on the edge during up to two seconds of edge pressure.
@@ -452,16 +574,27 @@ class WaylandPortal:
         # Tear down input capture before waiting for unrelated PipeWire processes.
         if self.transport:
             self.transport.close()
-        for session in reversed(self.sessions):
+        await self.close_session(self.capture)
+        try:
+            await self.close_remote()
+        finally:
+            self.connection.close()
+
+    async def close_session(self, session):
+        if session:
             try:
                 await self.connection.call(PREFIX + "Session", "Close", path=session)
             except (RuntimeError, OSError, asyncio.TimeoutError):
                 pass
-        self.connection.close()
+
+    async def close_remote(self):
+        remote, self.remote = self.remote, None
         for task in self.readers:
             task.cancel()
         if self.readers:
             await asyncio.gather(*self.readers, return_exceptions=True)
+        self.readers.clear()
+        await self.close_session(remote)
         for process in self.processes:
             if process.returncode is None:
                 try:
@@ -473,3 +606,8 @@ class WaylandPortal:
                 except asyncio.TimeoutError:
                     process.kill()
                     await process.wait()
+        self.processes.clear()
+        self.streams.clear()
+        self.streaming.clear()
+        self.cursor.clear()
+        self.remote_error = None

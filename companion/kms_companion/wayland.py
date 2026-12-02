@@ -69,6 +69,7 @@ class WaylandDesktop:
         self.armed = False
         self.corner = 8
         self.closed = False
+        self.session_failed = False
         self.task = None
 
     @property
@@ -115,11 +116,15 @@ class WaylandDesktop:
     def setup(self, restoring=False):
         with self.lock:
             if self.thread and self.thread.is_alive():
+                if self.setup_state == "reconnect" and not self.session_failed and self.loop:
+                    self.set_switching_status("requesting", "Waiting for Wayland permission")
+                    self.loop.call_soon_threadsafe(self.portal.request_reconnect)
                 return {"reason": self.reason}
             self.restore_attempted = True
             self.closed = False
-            self.setup_state = "restoring" if restoring else "requesting"
-            self.reason = ("Restoring Wayland permissions" if restoring else "Waiting for Wayland permission")
+            self.session_failed = False
+            self.set_switching_status("restoring" if restoring else "requesting",
+                                      "Restoring Wayland permissions" if restoring else "Waiting for Wayland permission")
             self.thread = threading.Thread(target=self._run, args=(restoring,), daemon=True, name="kms-wayland")
             self.thread.start()
             return {"reason": self.reason}
@@ -132,11 +137,8 @@ class WaylandDesktop:
                 self.loop = asyncio.get_running_loop()
                 self.portal = (self.portal_factory or WaylandPortal)(self)
                 await self.portal.start(restoring=restoring)
-                with self.lock:
-                    self.available = True
-                    self.setup_state = "granted"
-                    self.reason = "Ready (Wayland experimental; desktop validation pending)"
-                while not self.closed and self.available:
+                while not self.closed and not self.session_failed:
+                    await self.portal.refresh_display()
                     # HID or radio requests can block the worker while the compositor holds input.
                     with self.lock:
                         if self.capture and time.monotonic() >= self.capture_deadline:
@@ -153,19 +155,25 @@ class WaylandDesktop:
                 self.loop = None
         asyncio.run(run())
 
-    def failed(self, reason):
+    def set_switching_status(self, state, reason):
         with self.lock:
-            self.available = False
-            self.armed = False
-            self.capture = None
-            self.rects = []
-            self.setup_state = "reconnect"
+            self.available = state == "granted"
+            if not self.available:
+                self.armed = False
+                self.capture = None
+            self.setup_state = state
             self.reason = reason
 
+    def failed(self, reason):
+        with self.lock:
+            self.session_failed = True
+            self.rects = []
+            self.set_switching_status("reconnect", reason)
+
     def set_screens(self, screens):
-        if not 0 < len(screens) <= 16 or any(not 8 <= r.width <= 32768 or not 8 <= r.height <= 32768
+        if len(screens) > 16 or any(not 8 <= r.width <= 32768 or not 8 <= r.height <= 32768
                 or not -100000 <= r.x <= 100000 or not -100000 <= r.y <= 100000 for r in screens):
-            raise ValueError("Wayland must report 1–16 usable monitor zones")
+            raise ValueError("Wayland reported invalid monitor zones")
         with self.lock:
             self.rects = list(screens)
             self.capture = None
