@@ -11,7 +11,7 @@ depend on this backend.
    start KMSwitcher from the application menu as your desktop user.
 2. Run `kmswitcher wayland check` to inspect the required portal capabilities.
    This is read-only and does not request permission or move the pointer.
-3. Open **Desk layout** and choose **Set up Wayland switching (experimental)**, or run
+3. Open **Desk layout** and choose **Enable Wayland switching**, or run
    `kmswitcher wayland setup` with the background helper running.
 4. Grant pointer-control and edge-capture access in the desktop's permission
    dialogs. Select **every monitor** when asked which screens to share.
@@ -19,11 +19,13 @@ depend on this backend.
    `Linux Wayland (experimental)` and a ready desktop before automatic switching
    can be offered to the controller. Save station placement as usual.
 
-Startup and the read-only `desktop` diagnostic do not open permission dialogs.
-Permissions can be restored on later explicit setup requests when the portal
-supports persistence. Some portal versions require permission again. Restore
-tokens are kept in the user's KMSwitcher configuration directory with restricted
-file permissions; they are not part of exported desk layouts.
+On first use, KMSwitcher waits for you to enable Wayland switching. When both grants
+have been remembered, the helper tries to restore them once after startup while
+automatic switching is enabled and the desktop is unlocked. The desktop may ask
+again if a saved grant is stale. If you decline, use **Reconnect Wayland switching**
+when you are ready to grant access again. The read-only `desktop` diagnostic
+never opens permission dialogs. Restore tokens live in the local KMSwitcher
+configuration directory.
 
 ## Required desktop support
 
@@ -61,7 +63,9 @@ switching cooldown also apply.
 The companion arms capture only while its receiver is selected and automatic
 switching is enabled. It releases capture on cancellation or inactivity and
 disarms before a handoff or when the receiver is deselected. On KDE, the default
-shortcut for releasing active capture is **Meta+Shift+Esc**.
+shortcut for releasing active capture is **Meta+Shift+Esc**. KDE shows its Input
+Capture Started notification when a screen-edge barrier activates. Manual
+selection routes USB input through the controller without activating capture.
 
 On arrival, the companion requests the destination position and checks cursor
 metadata from the authorized screen stream. A matching coordinate must be
@@ -74,14 +78,15 @@ existing eligible-destination retry behavior.
 Screen-sharing permission is required to obtain this position feedback. The
 reader consumes cursor metadata; it does not inspect, save or transmit video
 pixels. The desktop may display its normal screen-sharing indicator while the
-permission session is open. Pointer parking after an edge switch is available
-on X11 and Windows.
+permission session is open. **Park pointer after an edge switch** in **Desk
+layout** reuses these permissions to move the source pointer after a confirmed
+handoff. The companion skips parking if it cannot observe the source pointer
+or the pointer moves during confirmation.
 
 If permission is revoked, a portal or verification stream disconnects, or monitor
 geometry changes, the companion withdraws desktop readiness and closes its
-sessions. Run setup again to rebuild them. This experimental version deliberately
-requires explicit setup instead of automatically opening new permission dialogs
-after a display change. Desktops whose frame timestamps cannot establish fresh
+sessions. Use **Reconnect Wayland switching** to rebuild them after a display
+change or lost session. Desktops whose frame timestamps cannot establish fresh
 monotonic cursor feedback cannot confirm arrivals.
 
 ## Validation status

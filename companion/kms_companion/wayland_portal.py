@@ -23,6 +23,10 @@ class PortalError(RuntimeError):
         super().__init__(message)
 
 
+class PermissionDeclined(RuntimeError):
+    pass
+
+
 def unpack(value):
     if hasattr(value, "signature") and hasattr(value, "value"):
         return unpack(value.value)
@@ -98,7 +102,7 @@ class PortalConnection:
                 raise RuntimeError("The portal returned an unexpected request handle")
             response, results = await asyncio.wait_for(future, timeout)
             if response:
-                raise RuntimeError("Wayland permission was denied or setup was cancelled")
+                raise PermissionDeclined("Wayland permission was denied or setup was cancelled")
             return results
         finally:
             self.pending.pop(path, None)
@@ -146,17 +150,10 @@ class WaylandPortal:
         self.barrier_corner = None
         self.accepted_barriers = {}
         self.zone_set = None
-        self.tokens = {}
         self.closing = False
         self.failure = None
-        from .agent import config_directory
-        self.token_file = Path(desktop.directory or config_directory()) / "wayland-permissions.json"
-        try:
-            self.tokens = json.loads(self.token_file.read_text(encoding="utf-8"))
-            if not isinstance(self.tokens, dict):
-                self.tokens = {}
-        except (OSError, ValueError):
-            pass
+        self.token_file = desktop.token_file
+        self.tokens = desktop.load_restore_tokens()
 
     def variants(self, **values):
         return {key: self.connection.Variant(signature, value) for key, (signature, value) in values.items()}
@@ -201,10 +198,26 @@ class WaylandPortal:
             options.update(self.variants(restore_token=("s", self.tokens[name])))
         return options
 
-    async def start(self):
+    async def start_permission(self, interface, session, options, token_name):
+        try:
+            result = await self.connection.request(interface, "Start", "osa{sv}", [session, "", options])
+        except PermissionDeclined:
+            # A later helper startup should wait for an explicit setup after a declined prompt.
+            if token_name in self.tokens:
+                self.save_token(token_name, {})
+            raise
+        self.save_token(token_name, result)
+        return result
+
+    async def start(self, restoring=False):
         properties, missing = await self.probe()
         if missing:
             raise RuntimeError("Wayland desktop missing required support: " + ", ".join(missing))
+        remote_version = properties["RemoteDesktop"].get("version", 0)
+        capture_version = properties["InputCapture"].get("version", 0)
+        if restoring and (min(remote_version, capture_version) < 2 or not all(
+                isinstance(self.tokens.get(name), str) and self.tokens[name] for name in ("remote", "capture"))):
+            raise RuntimeError("Wayland permissions need to be renewed in Desk layout")
         from .wayland_ei import CaptureTransport
         self.transport = CaptureTransport(self.fail)
         helper = Path(__file__).with_name("kms-wayland-cursor")
@@ -214,25 +227,22 @@ class WaylandPortal:
             [self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)))])
         self.remote = result["session_handle"]; self.sessions.append(self.remote)
         options = self.variants(types=("u", 2))
-        if properties["RemoteDesktop"].get("version", 0) >= 2:
+        if remote_version >= 2:
             options.update(self.restore_options("remote"))
         await self.connection.request("RemoteDesktop", "SelectDevices", "oa{sv}", [self.remote, options])
         await self.connection.request("ScreenCast", "SelectSources", "oa{sv}",
             [self.remote, self.variants(types=("u", 1), multiple=("b", True), cursor_mode=("u", 4))])
-        result = await self.connection.request("RemoteDesktop", "Start", "osa{sv}", [self.remote, "", {}])
-        self.save_token("remote", result)
+        result = await self.start_permission("RemoteDesktop", self.remote, {}, "remote")
         if not result.get("devices", 0) & 2:
             raise RuntimeError("Wayland pointer-control permission was not granted")
         self.streams = result.get("streams", [])
-        version = properties["InputCapture"].get("version", 0)
-        if version >= 2:
+        if capture_version >= 2:
             reply = await self.connection.call(PREFIX + "InputCapture", "CreateSession2", "a{sv}",
                 [self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)))])
             self.capture = unpack(reply.body[0])["session_handle"]; self.sessions.append(self.capture)
             options = self.restore_options("capture")
             options.update(self.variants(capabilities=("u", 2)))
-            result = await self.connection.request("InputCapture", "Start", "osa{sv}", [self.capture, "", options])
-            self.save_token("capture", result)
+            result = await self.start_permission("InputCapture", self.capture, options, "capture")
         else:
             result = await self.connection.request("InputCapture", "CreateSession", "sa{sv}",
                 ["", self.variants(session_handle_token=("s", "kms" + secrets.token_hex(12)), capabilities=("u", 2))])
@@ -249,9 +259,13 @@ class WaylandPortal:
                 raise RuntimeError("Wayland screen streams must provide monitor position and logical size")
             rect = Rect(*info["position"], *info["size"])
             if rect not in screens or rect in [item[2] for item in mapped]:
+                if "remote" in self.tokens:
+                    self.save_token("remote", {})
                 raise RuntimeError("Wayland capture zones and screen streams use incompatible coordinates")
             mapped.append((node, info, rect))
         if len(mapped) != len(screens):
+            if "remote" in self.tokens:
+                self.save_token("remote", {})
             raise RuntimeError("Select every monitor so Wayland can verify pointer arrival across the desktop")
         self.streams = mapped
         reply = await self.connection.call(PREFIX + "InputCapture", "ConnectToEIS", "oa{sv}", [self.capture, {}])
@@ -414,6 +428,24 @@ class WaylandPortal:
             except asyncio.TimeoutError:
                 return False
         return False
+
+    async def parking_pointer(self):
+        # Releasing capture may leave the cursor hidden in the stream until its next frame.
+        deadline = time.monotonic() + .07
+        while not self.closing and not self.failure:
+            now = time.monotonic()
+            latest = max(self.cursor.values(), key=lambda sample: sample[2], default=None)
+            # The pointer can be stationary on the edge during up to two seconds of edge pressure.
+            if latest and 0 <= now - latest[2] <= 3:
+                return latest[:2]
+            if now >= deadline:
+                break
+            self.cursor_changed.clear()
+            try:
+                await asyncio.wait_for(self.cursor_changed.wait(), deadline - now)
+            except asyncio.TimeoutError:
+                break
+        return None
 
     async def close(self):
         self.closing = True

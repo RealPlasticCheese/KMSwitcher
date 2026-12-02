@@ -1,7 +1,9 @@
 """Experimental Wayland desktop boundary; portal I/O stays off the HID worker."""
 import asyncio
 from concurrent.futures import CancelledError, TimeoutError as FutureTimeout
+import json
 import math
+from pathlib import Path
 import threading
 import time
 
@@ -47,14 +49,17 @@ class WaylandDesktop:
     name = "Linux Wayland (experimental)"
 
     def __init__(self, directory=None, portal_factory=None, session_ready=None):
+        from .agent import config_directory
         from .desktop import LinuxSession
-        self.directory = directory
+        self.token_file = Path(directory or config_directory()) / "wayland-permissions.json"
         self.portal_factory = portal_factory
         self.session = LinuxSession()
         self.session_ready = session_ready or self.session.ready
         self.lock = threading.RLock()
         self.rects = []
-        self.reason = "Wayland permission required; choose Set up Wayland switching"
+        self.reason = "Wayland permission required. Enable Wayland switching in Desk layout."
+        self.setup_state = "required"
+        self.restore_attempted = False
         self.available = False
         self.loop = None
         self.portal = None
@@ -90,26 +95,46 @@ class WaylandDesktop:
         with self.lock:
             return self.available and bool(self.rects)
 
-    def setup(self):
+    def load_restore_tokens(self):
+        try:
+            tokens = json.loads(self.token_file.read_text(encoding="utf-8"))
+            if isinstance(tokens, dict):
+                return tokens
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def restore(self):
+        if self.restore_attempted or not self.session_ready():
+            return
+        self.restore_attempted = True
+        tokens = self.load_restore_tokens()
+        if all(isinstance(tokens.get(name), str) and tokens[name] for name in ("remote", "capture")):
+            self.setup(restoring=True)
+
+    def setup(self, restoring=False):
         with self.lock:
             if self.thread and self.thread.is_alive():
                 return {"reason": self.reason}
+            self.restore_attempted = True
             self.closed = False
-            self.reason = "Waiting for Wayland permission (experimental)"
-            self.thread = threading.Thread(target=self._run, daemon=True, name="kms-wayland")
+            self.setup_state = "restoring" if restoring else "requesting"
+            self.reason = ("Restoring Wayland permissions" if restoring else "Waiting for Wayland permission")
+            self.thread = threading.Thread(target=self._run, args=(restoring,), daemon=True, name="kms-wayland")
             self.thread.start()
             return {"reason": self.reason}
 
-    def _run(self):
+    def _run(self, restoring):
         async def run():
             try:
                 self.task = asyncio.current_task()
                 from .wayland_portal import WaylandPortal
                 self.loop = asyncio.get_running_loop()
                 self.portal = (self.portal_factory or WaylandPortal)(self)
-                await self.portal.start()
+                await self.portal.start(restoring=restoring)
                 with self.lock:
                     self.available = True
+                    self.setup_state = "granted"
                     self.reason = "Ready (Wayland experimental; desktop validation pending)"
                 while not self.closed and self.available:
                     # HID or radio requests can block the worker while the compositor holds input.
@@ -134,6 +159,7 @@ class WaylandDesktop:
             self.armed = False
             self.capture = None
             self.rects = []
+            self.setup_state = "reconnect"
             self.reason = reason
 
     def set_screens(self, screens):
@@ -221,13 +247,22 @@ class WaylandDesktop:
         self.session.lock_checked = 0
         if not self.ready() or not any(r.contains(x, y) for r in self.screens()):
             return False
-        future = self._submit(self.portal.place(x, y))
+        return bool(self._portal_result(self.portal.place(x, y), .18) and self.ready())
+
+    def parking_pointer(self):
+        """Read the last visible cursor position from the authorized monitor streams."""
+        if self.ready():
+            return self._portal_result(self.portal.parking_pointer(), .1)
+        return None
+
+    def _portal_result(self, coroutine, timeout):
+        future = self._submit(coroutine)
         try:
-            return bool(future and future.result(timeout=.18) and self.ready())
+            return future.result(timeout=timeout) if future else None
         except (CancelledError, FutureTimeout, RuntimeError, OSError):
             if future:
                 future.cancel()
-            return False
+            return None
 
     def pointer(self):
         raise RuntimeError("Wayland uses edge events; a global pointer query is unavailable")

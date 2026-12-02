@@ -1,6 +1,7 @@
 """Wayland lifecycle and handoff contracts, independent of a running compositor."""
 import asyncio
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -32,7 +33,8 @@ class FakePortal:
         self.placements = []
         self.accept = True
 
-    async def start(self):
+    async def start(self, restoring=False):
+        self.restoring = restoring
         self.desktop.set_screens([Rect(-100, 0, 100, 100)])
 
     async def close(self): self.closed = True
@@ -54,7 +56,7 @@ class DesktopTests(unittest.TestCase):
         desktop = WaylandDesktop(portal_factory=FakePortal, session_ready=lambda: True)
         self.addCleanup(desktop.close)
         self.assertFalse(desktop.ready())
-        self.assertIsNone(desktop.thread)  # Starting the companion never opens permission dialogs.
+        self.assertIsNone(desktop.thread)
         desktop.setup()
         self.wait_until(desktop.ready)
         return desktop
@@ -72,6 +74,37 @@ class DesktopTests(unittest.TestCase):
         desktop.close()
         self.assertTrue(desktop.portal.closed)
         self.assertFalse(desktop.thread.is_alive())
+
+    def test_saved_grants_restore_once_when_the_session_unlocks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unlocked = False
+            desktop = WaylandDesktop(directory, portal_factory=FakePortal, session_ready=lambda: unlocked)
+            self.addCleanup(desktop.close)
+            desktop.token_file.write_text(json.dumps({"remote": "remote-token", "capture": "capture-token"}))
+            desktop.restore()
+            self.assertIsNone(desktop.thread)
+            unlocked = True
+            desktop.restore()
+            self.wait_until(desktop.ready)
+            self.assertTrue(desktop.portal.restoring)
+            self.assertEqual(desktop.setup_state, "granted")
+            desktop.failed("Permission revoked")
+            self.wait_until(lambda: not desktop.thread.is_alive())
+            thread = desktop.thread
+            desktop.restore()
+            self.assertIs(desktop.thread, thread)
+            self.assertEqual(desktop.setup_state, "reconnect")
+
+    def test_first_run_or_partial_grant_waits_for_explicit_setup(self):
+        for tokens in (None, {"remote": "remote-token"}):
+            with self.subTest(tokens=tokens), tempfile.TemporaryDirectory() as directory:
+                desktop = WaylandDesktop(directory, portal_factory=FakePortal, session_ready=lambda: True)
+                self.addCleanup(desktop.close)
+                if tokens:
+                    desktop.token_file.write_text(json.dumps(tokens))
+                desktop.restore()
+                self.assertIsNone(desktop.thread)
+                self.assertEqual(desktop.setup_state, "required")
 
     def test_captured_edge_is_used_without_a_global_pointer_query_and_reverse_motion_releases(self):
         desktop = self.make_desktop()
@@ -111,7 +144,7 @@ class DesktopTests(unittest.TestCase):
 
     def test_stopping_during_a_permission_prompt_cancels_setup(self):
         class WaitingPortal(FakePortal):
-            async def start(self): await asyncio.Future()
+            async def start(self, restoring=False): await asyncio.Future()
         desktop = WaylandDesktop(portal_factory=WaitingPortal, session_ready=lambda: True)
         self.addCleanup(desktop.close)
         desktop.setup()
@@ -222,6 +255,33 @@ class PortalTests(unittest.IsolatedAsyncioTestCase):
         await self.portal.set_capture(True, 8)
         self.portal.connection.request.assert_awaited_once()
         self.assertEqual([call[1] for call in self.calls], ["Enable", "Disable", "Enable"])
+
+    async def test_restore_does_not_prompt_if_portal_cannot_restore_both_sessions(self):
+        self.portal.tokens = {"remote": "remote-token", "capture": "capture-token"}
+        self.portal.probe = AsyncMock(return_value=(
+            {"RemoteDesktop": {"version": 2}, "InputCapture": {"version": 1}}, []))
+        self.portal.connection.request = AsyncMock()
+        with self.assertRaisesRegex(RuntimeError, "permissions need to be renewed"):
+            await self.portal.start(restoring=True)
+        self.portal.connection.request.assert_not_awaited()
+
+    async def test_declined_prompt_drops_only_its_restore_token(self):
+        from kms_companion.wayland_portal import PermissionDeclined
+        self.portal.save_token("remote", {"restore_token": "remote-token"})
+        self.portal.save_token("capture", {"restore_token": "capture-token"})
+        self.portal.connection.request = AsyncMock(side_effect=PermissionDeclined("Cancelled"))
+        with self.assertRaises(PermissionDeclined):
+            await self.portal.start_permission("InputCapture", self.portal.capture, {}, "capture")
+        self.assertEqual(self.desktop.load_restore_tokens(), {"remote": "remote-token"})
+
+    async def test_parking_waits_for_visible_cursor_metadata_after_capture(self):
+        self.portal.cursor[42] = (-150, -50, time.monotonic() - 4)
+        parking = asyncio.create_task(self.portal.parking_pointer())
+        await asyncio.sleep(0)
+        self.assertFalse(parking.done())
+        self.portal.cursor[42] = (-149, -51, time.monotonic())
+        self.portal.cursor_changed.set()
+        self.assertEqual(await parking, (-149, -51))
 
     async def test_placement_requires_fresh_matching_cursor_metadata(self):
         self.portal.cursor[42] = (-150, -50, time.monotonic() - 1)

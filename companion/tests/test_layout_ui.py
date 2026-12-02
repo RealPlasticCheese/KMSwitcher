@@ -174,6 +174,7 @@ class LayoutUiTests(unittest.TestCase):
 
     def test_pointer_parking_is_local_and_status_refresh_does_not_save_it(self):
         parking = self.window.pointer_parking
+        self.assertTrue(self.window.tabs.widget(1).isAncestorOf(parking))
         self.assertEqual([parking.itemText(i) for i in range(parking.count())],
                          ["Bottom right", "Bottom left", "Top right", "Top left", "Top centre", "Bottom centre", "Left centre", "Right centre", "Disabled"])
         self.assertEqual(parking.currentData(), "bottom-right")
