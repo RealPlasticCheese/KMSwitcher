@@ -3,6 +3,8 @@
 CONTENT_LABELS = {"text": "Plain text", "rich": "Formatted text", "image": "Images", "files": "Files and folders"}
 RECEIVE_LABELS = {"clipboard": "Put on clipboard automatically", "manual": "Accept manually in Transfers", "save": "Save automatically to folder"}
 DEFAULT_RECEIVING = {"text": "clipboard", "rich": "clipboard", "image": "manual", "files": "manual"}
+DEFAULT_RETENTION_DAYS = 7
+MAX_RETENTION_DAYS = 3650
 AUTOMATIC_MODES = {"off": "Off", "selected": "Selected computers", "all": "All available paired computers"}
 DEFAULT_AUTOMATIC = dict.fromkeys(CONTENT_LABELS, "off")
 
@@ -19,6 +21,9 @@ def content_type(manifest):
 
 
 def receiving_settings(settings):
+    retention_days = settings.get("retention_days", DEFAULT_RETENTION_DAYS)
+    if type(retention_days) is not int or not 1 <= retention_days <= MAX_RETENTION_DAYS:
+        raise ValueError(f"Choose a clipboard retention period of 1–{MAX_RETENTION_DAYS} days")
     receiving = settings.get("receiving", {})
     if not isinstance(receiving, dict) or any(key not in CONTENT_LABELS for key in receiving):
         raise ValueError("Choose a receiving behaviour for each clipboard type")
@@ -32,7 +37,7 @@ def receiving_settings(settings):
     if not isinstance(notifications, dict) or any(
             kind not in CONTENT_LABELS or type(enabled) is not bool for kind, enabled in notifications.items()):
         raise ValueError("Choose whether to show an arrival popup for each clipboard type")
-    return dict(receiving=receiving, save_folder=folder.strip(),
+    return dict(receiving=receiving, save_folder=folder.strip(), retention_days=retention_days,
                 arrival_popups={kind: notifications.get(kind, True) for kind in CONTENT_LABELS})
 
 

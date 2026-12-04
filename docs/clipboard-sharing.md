@@ -89,7 +89,7 @@ individual actions:
   selected. Use **Open location** in that transfer's **Actions** column to reveal
   it again. If the Linux file manager does not support selection, its parent
   directory opens instead. The button becomes available only after a successful
-  save and stays available until the transfer is dismissed or the helper restarts.
+  save and stays available while the transfer is listed.
 
 Manual acceptance and saving leave the current clipboard untouched. Private
 application formats are not transported; supported representations are retained.
@@ -107,8 +107,7 @@ Completed sends and incoming items can also be dismissed individually.
 file type. **Open folder** goes straight to the extracted files, which have names
 such as `Clipboard.txt` and `Clipboard.png`. For a transfer with one text,
 PDF, image, audio or video file, **View** opens it in its default app. Other
-file and folder transfers open in the file manager. If staging expires after
-a save, **View** can open the saved copy.
+file and folder transfers open in the file manager.
 **Open transfer folder** opens the local staging directory in Explorer (or the
 default Linux file manager). On Windows this is
 `%LOCALAPPDATA%\KMSwitcher\clipboard`; Linux uses
@@ -120,13 +119,17 @@ that reports an error. Cancel notices use the paired dongles for both content
 transports. Progress updates keep the action buttons available while clicked.
 If verification finishes before cancellation arrives, the received content remains
 available to accept or save.
-Prepared files must remain in staging for subsequent Paste to work; **Remove staged
-files…** explicitly releases them after confirmation. Unsaved received items and
-staged files are cleared when the background helper restarts. Save important files
-before quitting. The clipboard snapshot is not a clipboard history or backup.
-Automatically placed text/images remain available for **Save to…** in a bounded
-cache until dismissed, ten minutes elapse, or newer receives need the space.
-This does not remove the content already placed on the OS clipboard or saved files.
+In **Settings → Clipboard**, **Keep received items for** defaults to **7 days**.
+The period starts when a receive completes. Verified received items stay available
+across companion restarts. The next clipboard transfer, opening **Transfers**, or
+saving clipboard settings removes expired items from staging and the list. Hover
+over a transfer to see when it expires. Use **Older** and **Newer** to browse larger
+transfer lists.
+
+Prepared files rely on the staged copy for Paste. To keep the files past that item's
+expiration, use **Save to…** and paste from the saved folder. **Remove staged files…**
+releases the temporary copy after confirmation. Text and images already placed on
+the system clipboard and files saved independently are outside this cleanup.
 
 ## Transport preferences belong to the computer
 
@@ -157,8 +160,9 @@ Network-only mode reports the failure. Nothing uses an internet server.
 
 The default maximum is 256 MiB per item (configurable from 1 to 2048 MiB on each
 computer). Both the packed transfer and unpacked content must fit the receiving
-limit. Up to eight incoming items and twice the configured item limit may be staged;
-dismiss items to free space. Bundles reject unsafe/ambiguous paths, links/junctions,
+limit. Up to eight unfinished receives can run concurrently. Completed receives
+count toward a total staging allowance of twice the configured item limit in packed
+bytes. Dismiss received items to free space sooner. Bundles reject unsafe/ambiguous paths, links/junctions,
 unsupported MIME formats and more than 10,000 source entries. Destination files are
 never overwritten by Save to.
 

@@ -175,6 +175,26 @@ def unpack_bundle(path, destination, limit=DEFAULT_LIMIT):
         raise
 
 
+def load_staged_manifest(directory):
+    """Read the manifest written after successful extraction."""
+    path = directory / "manifest.json"
+    if path.stat().st_size > 65536:
+        raise ValueError("Clipboard manifest is too large")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    formats, roots = manifest["formats"], manifest["roots"]
+    if manifest["schema"] != 1 or not isinstance(formats, dict) or not isinstance(roots, list) or not (formats or roots):
+        raise ValueError("Unsupported staged clipboard bundle")
+    for mime, entry in formats.items():
+        if (mime not in FORMATS or not isinstance(entry, str) or
+                safe_name(entry).parent != PurePosixPath("formats") or not (directory / entry).is_file()):
+            raise ValueError("Invalid staged clipboard format")
+    for entry in roots:
+        if not isinstance(entry, str) or safe_name(entry).parent != PurePosixPath("files") or not (directory / entry).exists():
+            raise ValueError("Invalid staged clipboard file")
+    kind = "files" if roots else "text" if set(formats) == {"text/plain"} else "content"
+    return dict(schema=1, kind=kind, formats=formats, roots=roots)
+
+
 def save_files(staging, manifest, parent, name):
     """Always create a new folder; never overwrite destination files."""
     safe_name(name)

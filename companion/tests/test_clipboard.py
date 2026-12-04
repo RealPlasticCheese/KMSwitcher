@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 import zipfile
 from kms_companion.clipboard_content import build_bundle, file_digest, safe_name, unpack_bundle
 from kms_companion.clipboard_protocol import (Advertisement, Kind, Packet, SecureRecords, transports,
@@ -667,16 +667,54 @@ class ServiceTests(unittest.TestCase):
         self.request(replace(self.base, kind=Kind.END, data=b""))
         self.assertEqual(len(self.b.incoming), 1)
 
-    def test_accepted_cache_is_evicted_before_blocking_new_receives(self):
+    def test_many_completed_receives_remain_available_and_can_be_paged(self):
+        for number in range(40):
+            self.a._stream(replace(self.base, transfer=123 + number), self.bundle, self.request, 160)
+            if number % 2:
+                self.b.applied(next(reversed(self.b.items)))
+        ids = list(self.b.items)
+        self.assertEqual(len(ids), 40)
+        self.assertTrue(all(self.b.content(identifier) for identifier in ids))
+        with patch("kms_companion.clipboard_service.TRANSFER_PAGE_SIZE", 16):
+            status = self.b.status(page=1)
+        self.assertEqual([item["id"] for item in status["items"]], ids[-16:])
+        self.assertEqual([item["id"] for item in status["transfer_items"]], ids[8:24])
+        self.assertEqual((status["transfer_count"], status["transfer_last_page"]), (40, 2))
+
+    def test_new_receive_reclaims_expired_staging_before_checking_byte_quota(self):
+        from kms_companion.clipboard_service import SECONDS_PER_DAY
+        now = time.time()
+        size = self.bundle.stat().st_size
         self.a._stream(self.base, self.bundle, self.request, 160)
-        identifier = next(iter(self.b.items))
-        self.b.applied(identifier)
-        with patch("kms_companion.clipboard_service.MAX_PENDING", 1):
+        old = next(iter(self.b.incoming.values()))
+        self.b.applied(old["id"])
+        with patch("kms_companion.clipboard_service.time.time", return_value=now + SECONDS_PER_DAY):
             self.a._stream(replace(self.base, transfer=124), self.bundle, self.request, 160)
-        self.assertFalse(self.b.items[identifier]["available"])
-        with self.assertRaises(ValueError):
-            self.b.content(identifier)
-        self.assertEqual(self.request(self.base).offset, self.bundle.stat().st_size)
+        recent = self.b.incoming[(1, 101, 124)]
+        third = replace(self.base, transfer=125)
+        with patch.object(TransferService, "limit", new_callable=PropertyMock, return_value=size):
+            self.assertEqual(self.b.handle(third, "dongle").kind, Kind.ERROR)
+            self.assertTrue(old["directory"].exists())
+            with patch("kms_companion.clipboard_service.time.time", return_value=old["received_at"] + 7 * SECONDS_PER_DAY):
+                self.b._expire()
+                self.b.status(ui=True)
+                self.assertTrue(old["directory"].exists())
+                self.a._stream(third, self.bundle, self.request, 160)
+        self.assertFalse(old["directory"].exists())
+        self.assertNotIn(old["id"], self.b.items)
+        self.assertTrue(recent["directory"].exists())
+
+    def test_unfinished_receive_limit_still_applies(self):
+        from kms_companion.clipboard_service import MAX_ACTIVE_RECEIVES, RECEIVE_TTL
+        for number in range(MAX_ACTIVE_RECEIVES):
+            self.request(replace(self.base, transfer=123 + number))
+        extra = replace(self.base, transfer=123 + MAX_ACTIVE_RECEIVES)
+        response = self.b.handle(extra, "dongle")
+        self.assertEqual(response.kind, Kind.ERROR)
+        self.assertIn(b"unfinished transfers", response.data)
+        self.b.incoming[(1, 101, 123)]["seen"] -= RECEIVE_TTL + 1
+        self.b._expire()
+        self.request(extra)
 
     def test_automatic_save_has_a_stable_saved_outcome_and_does_not_publish(self):
         timestamp = datetime(2026, 11, 5, 6, 8, 22, 395339)
@@ -709,21 +747,46 @@ class ServiceTests(unittest.TestCase):
                 self.request(replace(packet, kind=Kind.END, data=b""))
                 self.assertEqual(item["state"], "Saved")
 
-    def test_saved_files_prepared_for_paste_are_not_expired_or_evicted(self):
-        self._file_bundle()
+    def test_prepared_files_survive_restart_then_expire_with_their_row(self):
+        from kms_companion.clipboard_service import SECONDS_PER_DAY
+        file = self._file_bundle()
         self.a._stream(self.base, self.bundle, self.request, 160)
         identifier = next(iter(self.b.items))
-        self.b.save(identifier, self.root, automatic=True)
+        saved = Path(self.b.save(identifier, self.root, automatic=True)["path"])
         self.b.content(identifier)
         incoming = next(iter(self.b.incoming.values()))
-        incoming["seen"] -= 601
-        self.b._expire()
-        self.assertTrue(incoming["directory"].exists())
-        self.assertIn(incoming["key"], self.b.incoming)
-        with patch("kms_companion.clipboard_service.MAX_PENDING", 1):
-            response = self.b.handle(replace(self.base, transfer=124), "dongle")
-        self.assertEqual(response.kind, Kind.ERROR)
-        self.assertTrue(incoming["directory"].exists())
+        self.b.close()
+        profile = self.b.root.parent
+        restarted = TransferService(profile)
+        self.addCleanup(restarted.close)
+        restarted.start()
+        restarted.slot, restarted.session, restarted.desktop_ready = 2, 303, True
+        status = restarted.status(ui=True)
+        item, = status["items"]
+        self.assertEqual(item["id"], identifier)
+        self.assertEqual(item["state"], "Saved")
+        self.assertTrue(item["prepared"])
+        self.assertTrue(item["manual_acceptance"])
+        self.assertEqual(restarted.content(identifier, automatic=True), {})
+        staged = Path(restarted.content(identifier, publish=False)["directory"]) / "files" / file.name
+        self.assertEqual(staged.read_bytes(), file.read_bytes())
+        with patch("kms_companion.clipboard_service.time.time", return_value=incoming["received_at"] + 7 * SECONDS_PER_DAY):
+            self.assertTrue(staged.exists())
+            self.assertEqual(restarted.status(clean=True)["items"], [])
+        self.assertFalse(staged.exists())
+        self.assertEqual((saved / file.name).read_bytes(), file.read_bytes())
+
+    def test_failed_receipt_write_can_retry_commit_without_duplicate_delivery(self):
+        self.request(self.base)
+        chunk = replace(self.base, kind=Kind.DATA, data=self.bundle.read_bytes())
+        self.request(chunk)
+        end = replace(self.base, kind=Kind.END, data=b"")
+        with patch.object(self.b, "_write_receipt", side_effect=OSError("Disk full")):
+            self.assertEqual(self.b.handle(end, "dongle").kind, Kind.ERROR)
+        self.assertNotIn("manifest", self.b.incoming[(1, 101, 123)])
+        self.request(end)
+        self.request(end)
+        self.assertEqual(len(self.b.items), 1)
 
 
 @unittest.skipUnless(importlib.util.find_spec("PySide6"), "Qt UI is optional")

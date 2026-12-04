@@ -102,6 +102,9 @@ def launch(*, execute=True, tray_only=False):
             self.edit_generation = 0
             self.deferred_peers = None
             self.clipboard_state = {}
+            self.transfer_page = 0
+            self.transfer_items_displayed = None
+            self.transfer_selection = None
             self.clipboard_paused = False
             self.clipboard_pause_pending = False
             self.clipboard_pause_generation = 0
@@ -299,7 +302,7 @@ def launch(*, execute=True, tray_only=False):
             self.clipboard_pause_action.triggered.connect(self.set_clipboard_paused)
             pause_checkbox.clicked.connect(self.set_clipboard_paused)
             menu.addSeparator()
-            menu.aboutToShow.connect(lambda: self.submit("clipboard-status", callback=self.show_clipboard_status, ui=True))
+            menu.aboutToShow.connect(self.request_clipboard_status)
             self.tray_enabled = QAction("Enable automatic switching", self)
             self.tray_enabled.setCheckable(True)
             self.tray_enabled.triggered.connect(lambda enabled: self.submit("auto", enabled=enabled))
@@ -319,7 +322,7 @@ def launch(*, execute=True, tray_only=False):
             self.loaded(dict(config=default_config(), revision=None))
             self.note.setText("Offline draft: arrange and export a layout, or connect a receiver and Reload to edit the master.")
             self.submit("status", callback=self.show_status)
-            self.submit("clipboard-status", callback=self.show_clipboard_status, ui=True)
+            self.request_clipboard_status()
             self.reload()
 
         def submit(self, command, callback=None, **args):
@@ -353,6 +356,8 @@ def launch(*, execute=True, tray_only=False):
             elif title == "Shortcuts":
                 future = self.submit("preferences-get", callback=self.shortcuts_panel.show_preferences)
                 future.kms_error = lambda error: self.shortcuts_panel.show_unavailable()
+            elif title == "Transfers" and self.isVisible():
+                self.request_clipboard_status(clean=True)
 
         def select_settings_tab(self, title):
             for index in range(self.tabs.count()):
@@ -443,12 +448,12 @@ def launch(*, execute=True, tray_only=False):
             if self.status_ticks >= 10 and not polling:
                 self.status_ticks = 0
                 self.submit("status", callback=self.show_status)
-                self.submit("clipboard-status", callback=self.show_clipboard_status, ui=True)
+                self.request_clipboard_status()
                 if self.log_dialog and self.log_dialog.isVisible() and not any(
                         f.kms_command.startswith('diagnostics-') for f, _ in self.pending):
                     self.submit('diagnostics-status', callback=self.log_dialog.show_state)
             elif self.status_ticks % 2 == 0 and not polling:
-                self.submit("clipboard-status", callback=self.show_clipboard_status, ui=True)
+                self.request_clipboard_status()
 
         def show_status(self, s):
             self.recovery_notifications.setChecked(s.get('recovery_notifications', True))
@@ -585,6 +590,10 @@ def launch(*, execute=True, tray_only=False):
             if identifier is not None:
                 self.show_transfers(transfer_id=identifier)
 
+        def request_clipboard_status(self, *, clean=False):
+            return self.submit("clipboard-status", callback=self.show_clipboard_status,
+                               ui=True, clean=clean, page=self.transfer_page)
+
         def show_clipboard_status(self, state):
             from .clipboard_preferences import DEFAULT_RECEIVING
             self.clipboard_state = state
@@ -609,7 +618,7 @@ def launch(*, execute=True, tray_only=False):
             current_ids = {item["id"] for item in items}
             self.clipboard_applied.intersection_update(current_ids)
             self.clipboard_arrivals.intersection_update(current_ids)
-            self.incoming_action.setText(f"Clipboard transfers… ({len(items)})")
+            self.incoming_action.setText(f"Clipboard transfers… ({state.get('transfer_count', len(items))})")
             for item in items:
                 identifier = item["id"]
                 kind = item.get("content_type", item.get("kind"))
@@ -628,7 +637,7 @@ def launch(*, execute=True, tray_only=False):
                 previous = self.clipboard_notified.get(identifier)
                 current = item.get("state")
                 title = f"Clipboard: {current} · Dongle {item.get('slot', '?')}"
-                if item.get("direction") == "receive" and current == "Ready" and behaviour == "manual":
+                if item.get("direction") == "receive" and current == "Ready" and behaviour == "manual" and not item.get("restored"):
                     self.notify_clipboard_arrival(identifier, title, "Open Transfers to accept or save the received content")
                 elif current != previous and current in ("Complete", "Failed", "Cancelled") and not item.get("automatic"):
                     self.show_tray_message(title, item.get("detail", current))
@@ -643,13 +652,13 @@ def launch(*, execute=True, tray_only=False):
             self.clipboard_processing.add(identifier)
             generation = self.clipboard_pause_generation
             def apply(content):
-                if automatic and generation != self.clipboard_pause_generation:
+                if not content or automatic and generation != self.clipboard_pause_generation:
                     return
                 publish_clipboard(app.clipboard(), content)
                 self.submit("clipboard-applied", id=identifier)
                 self.note.setText("Received content is ready for normal Paste")
                 self.notify_clipboard_arrival(identifier, "Clipboard received", "Received content is ready to paste")
-            future = self.submit("clipboard-content", id=identifier, callback=apply)
+            future = self.submit("clipboard-content", id=identifier, callback=apply, **({"automatic": True} if automatic else {}))
             if future is not None:
                 future.clipboard_id = identifier
 
@@ -660,7 +669,7 @@ def launch(*, execute=True, tray_only=False):
             if self.transfer_dialog is None:
                 self.transfer_dialog = QWidget()
                 layout = QVBoxLayout(self.transfer_dialog)
-                label = QLabel("Receiving behaviour is set on the Clipboard tab. Accept or save individual items here. Prepared files remain available until the companion restarts.")
+                label = QLabel("Set receiving behaviour and retention on the Clipboard tab. Prepared files remain available for paste until the received item expires or is removed.")
                 label.setWordWrap(True); layout.addWidget(label)
                 folder_link = QLabel('<a href="clipboard-folder">Open transfer folder</a>')
                 folder_link.linkActivated.connect(self.open_transfer_folder)
@@ -695,14 +704,31 @@ def launch(*, execute=True, tray_only=False):
                     self.transfer_table.setColumnWidth(column, width)
                 self.transfer_table.verticalHeader().setDefaultSectionSize(52)
                 layout.addWidget(self.transfer_table)
+                pages = QHBoxLayout()
+                self.transfer_newer = QPushButton("Newer")
+                self.transfer_newer.clicked.connect(lambda: self.change_transfer_page(self.transfer_page - 1))
+                self.transfer_older = QPushButton("Older")
+                self.transfer_older.clicked.connect(lambda: self.change_transfer_page(self.transfer_page + 1))
+                self.transfer_page_label = QLabel()
+                for control in (self.transfer_newer, self.transfer_page_label, self.transfer_older):
+                    pages.addWidget(control)
+                    control.hide()
+                pages.addStretch()
+                layout.addLayout(pages)
                 self.tabs.addTab(self.transfer_dialog, "Transfers")
 
+        def change_transfer_page(self, page):
+            self.transfer_page = page
+            self.request_clipboard_status(clean=True)
+
         def show_transfers(self, *, transfer_id=None):
-            self.refresh_transfers()
+            self.transfer_selection = transfer_id
+            if transfer_id is not None and self.transfer_page:
+                self.change_transfer_page(0)
+            elif self.isVisible() and self.tabs.currentWidget() is self.transfer_dialog:
+                self.request_clipboard_status(clean=True)
             self.select_settings_tab("Transfers")
-            if transfer_id is not None:
-                self.select_transfer(transfer_id)
-                self.transfer_table.setFocus()
+            self.refresh_transfers()
 
         def select_transfer(self, identifier):
             table = self.transfer_table
@@ -731,7 +757,21 @@ def launch(*, execute=True, tray_only=False):
             requested = self.clipboard_state.get("settings", {}).get("speed", "conservative")
             effective = ", ".join(sorted(set(stream.get("links", {}).values()))) or "waiting for a transfer"
             self.transfer_speed.setText(f"Dongle profile: {requested}; local radio: {effective}")
-            items = self.clipboard_state.get("items", [])[::-1]
+            state = self.clipboard_state
+            last_page = state.get("transfer_last_page", 0)
+            self.transfer_page = min(self.transfer_page, last_page)
+            if state.get("transfer_page", 0) != self.transfer_page:
+                return
+            items = state.get("transfer_items", state.get("items", []))[::-1]
+            for control in (self.transfer_newer, self.transfer_page_label, self.transfer_older):
+                control.setVisible(last_page > 0)
+            self.transfer_newer.setEnabled(self.transfer_page > 0)
+            self.transfer_older.setEnabled(self.transfer_page < last_page)
+            self.transfer_page_label.setText(f"Page {self.transfer_page + 1} of {last_page + 1}")
+            if items == self.transfer_items_displayed:
+                self.focus_transfer_selection()
+                return
+            self.transfer_items_displayed = [dict(item) for item in items]
             table = self.transfer_table
             selected_row = table.currentRow()
             selected_cell = table.item(selected_row, 0)
@@ -748,12 +788,16 @@ def launch(*, execute=True, tray_only=False):
                           {"text": "Plain text", "rich": "Formatted text", "image": "Image", "content": "Image / rich text", "files": "Files / folders"}.get(item.get("content_type", item.get("kind")), "Preparing"),
                           f"{item.get('progress', 0):,} / {item.get('size', 0):,} bytes\n{item.get('bytes_per_second', 0) / 1024:.1f} KiB/s",
                           f"{item.get('state', '')}\n{item.get('transport', '')}"]
+                detail = item.get("detail", "")
+                if "expires_at" in item:
+                    expires = datetime.fromtimestamp(item["expires_at"]).strftime("%x %X")
+                    detail = f"{detail}\nExpires {expires}".strip()
                 for column, value in enumerate(values):
                     cell = table.item(row, column)
                     if cell is None:
                         cell = QTableWidgetItem()
                         table.setItem(row, column, cell)
-                    cell.setText(value); cell.setToolTip(item.get("detail", ""))
+                    cell.setText(value); cell.setToolTip(detail)
                 table.item(row, 0).setData(Qt.ItemDataRole.UserRole, identifier)
                 available = item.get("available", item.get("direction") == "receive" and
                                      item.get("state") in ("Ready", "On clipboard", "Saved"))
@@ -793,6 +837,13 @@ def launch(*, execute=True, tray_only=False):
                 table.setRowHeight(row, max(table.verticalHeader().defaultSectionSize(), actions.minimumSizeHint().height() + 1))
             if selected_id is not None and (selected_row >= len(items) or items[selected_row]["id"] != selected_id):
                 self.select_transfer(selected_id)
+            self.focus_transfer_selection()
+
+        def focus_transfer_selection(self):
+            if self.transfer_selection is not None:
+                self.select_transfer(self.transfer_selection)
+                self.transfer_table.setFocus()
+                self.transfer_selection = None
 
         def dismiss_transfer(self, identifier, prepared):
             if prepared and QMessageBox.question(self, "Remove staged files", "These files will no longer be available to paste. Remove the companion's staged copy?") != QMessageBox.StandardButton.Yes:
@@ -833,7 +884,7 @@ def launch(*, execute=True, tray_only=False):
             def finished(_result):
                 for button in buttons:
                     button.setEnabled(True)
-                self.submit("clipboard-status", callback=self.show_clipboard_status, ui=True)
+                self.request_clipboard_status()
 
             def failed(error):
                 finished(None)
@@ -854,9 +905,10 @@ def launch(*, execute=True, tray_only=False):
                         return
                     path = result["path"]
                     self.note.setText("Saved to " + path)
-                    for item in self.clipboard_state.get("items", []):
-                        if item["id"] == identifier:
-                            item["saved_path"] = path
+                    for key in ("items", "transfer_items"):
+                        for item in self.clipboard_state.get(key, ()):
+                            if item["id"] == identifier:
+                                item["saved_path"] = path
                     self.refresh_transfers()
                     if not automatic:
                         self.open_saved_location(path)
@@ -1242,7 +1294,10 @@ def launch(*, execute=True, tray_only=False):
             return QMessageBox.question(self, "Unsaved layout changes", "Discard the current layout edits?") == QMessageBox.StandardButton.Yes
 
         def open_settings(self):
+            was_visible = self.isVisible()
             self.showNormal(); self.raise_(); self.activateWindow()
+            if not was_visible and self.tabs.tabText(self.tabs.currentIndex()) == "Transfers":
+                self.request_clipboard_status(clean=True)
 
         def tray_activated(self, reason):
             if reason == QSystemTrayIcon.ActivationReason.Trigger:

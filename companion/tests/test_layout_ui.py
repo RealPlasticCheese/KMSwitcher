@@ -46,6 +46,7 @@ class LayoutUiTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.calls = []
+        self.clipboard_status = dict(items=[], peers=[])
         self.doc = dict(config=default_config(), revision=10)
         self.peers = [dict(slot=1, eligible=True, ready=True, enabled=True, session=1, age_ms=1,
                            screens=[dict(x=0, y=0, width=1920, height=1080),
@@ -72,7 +73,7 @@ class LayoutUiTests(unittest.TestCase):
         if command == "peers":
             return copy.deepcopy(self.peers)
         if command == "clipboard-status":
-            return dict(items=[], peers=[])
+            return copy.deepcopy(self.clipboard_status)
         return args
 
     def close_window(self):
@@ -95,8 +96,9 @@ class LayoutUiTests(unittest.TestCase):
         from PySide6.QtCore import QEvent
         from PySide6.QtWidgets import QPushButton
         item = dict(id=51, direction="receive", state="Ready", kind="files", prepared=True)
-        self.window.clipboard_state = dict(items=[item])
+        self.clipboard_status["items"] = [item]
         self.window.show_transfers()
+        self.drain()
 
         def buttons():
             return {b.text(): b for b in self.window.transfer_table.cellWidget(0, 6).findChildren(QPushButton)}
@@ -114,6 +116,7 @@ class LayoutUiTests(unittest.TestCase):
             future.kms_command = "clipboard-save"
             self.window.pending.append((future, submit.call_args.kwargs["callback"]))
             path = str(Path(self.directory.name) / "KMSwitcher-00000033")
+            item["saved_path"] = path
             future.set_result(dict(path=path))
             self.drain()
             reveal.assert_called_once_with(path)
@@ -137,8 +140,9 @@ class LayoutUiTests(unittest.TestCase):
 
     def test_clipboard_save_cancellation_and_failure_do_not_reveal_or_enable_location(self):
         from PySide6.QtWidgets import QPushButton
-        self.window.clipboard_state = dict(items=[dict(id=51, direction="receive", state="Ready", kind="files")])
+        self.clipboard_status["items"] = [dict(id=51, direction="receive", state="Ready", kind="files")]
         self.window.show_transfers()
+        self.drain()
         with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=""), \
              patch.object(self.window, "submit") as submit:
             self.window.save_received_files(51)
@@ -339,7 +343,7 @@ class LayoutUiTests(unittest.TestCase):
             self.drain()
             self.assertEqual([popup.args[0] for popup in notify.call_args_list],
                              ["Clipboard: Ready · Dongle 5", "Clipboard received"])
-            self.assertIn(("clipboard-content", dict(id=1)), self.calls)
+            self.assertIn(("clipboard-content", dict(id=1, automatic=True)), self.calls)
 
     def test_clipboard_popup_opens_transfers_and_reveals_its_item(self):
         from PySide6.QtCore import Qt
@@ -363,7 +367,8 @@ class LayoutUiTests(unittest.TestCase):
             self.assertTrue(table.viewport().rect().contains(table.visualItemRect(selected)))
             buttons = table.cellWidget(20, 6).findChildren(QPushButton)
             self.assertEqual([button.text() for button in buttons], ["Put on clipboard", "Save to…", "View", "Open folder", "Dismiss"])
-            submit.assert_not_called()
+            self.assertEqual(submit.call_args.args, ("clipboard-status",))
+            self.assertTrue(submit.call_args.kwargs["clean"])
 
             items.append(dict(id=21, direction="send", slot=1, state="Sending"))
             self.window.show_clipboard_status(dict(items=items))
@@ -372,6 +377,22 @@ class LayoutUiTests(unittest.TestCase):
 
             self.window.show_clipboard_status(dict(items=items[1:]))
             self.assertFalse(table.selectedItems())
+
+    def test_transfers_requests_older_page_and_shows_retention_deadline(self):
+        old = dict(id=1, direction="receive", state="Saved", kind="text", expires_at=1800000000)
+        new = dict(id=2, direction="send", state="Complete", kind="text")
+        self.window.show_clipboard_status(dict(items=[new], transfer_page=0, transfer_last_page=1))
+        with patch.object(self.window, "submit") as submit:
+            self.window.transfer_older.click()
+            self.assertEqual(submit.call_args.args, ("clipboard-status",))
+            self.assertEqual(submit.call_args.kwargs["page"], 1)
+            self.assertTrue(submit.call_args.kwargs["clean"])
+            submit.call_args.kwargs["callback"](dict(items=[new], transfer_items=[old],
+                                                       transfer_page=1, transfer_last_page=1))
+            self.assertEqual(self.window.transfer_table.item(0, 0).text(), "00000001")
+            self.assertIn("Expires", self.window.transfer_table.item(0, 0).toolTip())
+            self.assertFalse(self.window.transfer_older.isEnabled())
+            self.assertTrue(self.window.transfer_newer.isEnabled())
 
     def test_unrelated_tray_popup_does_not_reuse_clipboard_target(self):
         transfer = dict(id=1, direction="receive", slot=2, state="Ready", kind="image")
@@ -1201,12 +1222,15 @@ class LayoutUiTests(unittest.TestCase):
         self.assertEqual(command["values"]["slot_colors"][-1], 2)
         self.window.clipboard_preferences()
         panel = self.window.clipboard_panel
+        self.assertEqual(panel.retention_days.value(), 7)
         panel.name.setText("Desk laptop")
         panel.mode.setCurrentIndex(0)
+        panel.retention_days.setValue(14)
         panel.save.click(); self.drain()
         settings = next(args["settings"] for cmd, args in self.calls if cmd == "clipboard-settings")
         self.assertEqual(settings["name"], "Desk laptop")
         self.assertEqual(settings["max_mb"], 256)
+        self.assertEqual(settings["retention_days"], 14)
 
     def test_quit_keeps_unsaved_work_unless_discard_is_confirmed(self):
         from PySide6.QtWidgets import QMessageBox
