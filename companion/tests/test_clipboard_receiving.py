@@ -1,14 +1,17 @@
 """Receiving policy migration and lossless, timestamped clipboard exports."""
 from datetime import datetime
+import logging
+import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 import json
 from unittest.mock import patch
 
 from kms_companion.clipboard_content import build_bundle, save_content, unpack_bundle
 from kms_companion.clipboard_preferences import content_type, DEFAULT_RECEIVING
-from kms_companion.clipboard_service import TransferService
+from kms_companion.clipboard_service import SECONDS_PER_DAY, TransferService
 
 
 class ReceivingTests(unittest.TestCase):
@@ -82,7 +85,7 @@ class ReceivingTests(unittest.TestCase):
                 self.assertEqual(Path(result["folder"]), Path(result["path"]).parent)
                 export = service.save(1, directory)["path"]
             self.assertNotIn("published", incoming)
-            incoming["retained"] = False
+            service.incoming.clear()
             self.assertEqual(service.inspect(1), {"path": export})
 
     def test_existing_settings_gain_defaults_and_new_choices_persist(self):
@@ -90,8 +93,10 @@ class ReceivingTests(unittest.TestCase):
             service = TransferService(directory)
             old = dict(mode="dongle", name="Laptop", max_mb=32)
             self.assertEqual(service.configure(old)["receiving"], DEFAULT_RECEIVING)
+            self.assertEqual(service.settings["retention_days"], 7)
             for behaviour in ("manual", "clipboard", "save"):
-                settings = dict(old, receiving={kind: behaviour for kind in DEFAULT_RECEIVING}, save_folder=directory)
+                settings = dict(old, receiving={kind: behaviour for kind in DEFAULT_RECEIVING},
+                                save_folder=directory, retention_days=10)
                 expected = service.configure(settings)
                 self.assertEqual(TransferService(directory).settings, expected)
             for invalid in ({"rich": "unknown"}, {"file": "manual"}, {"text": []}, []):
@@ -100,6 +105,53 @@ class ReceivingTests(unittest.TestCase):
                 self.assertEqual(TransferService(directory).settings, expected)
             with self.assertRaisesRegex(ValueError, "folder"):
                 service.configure(dict(old, receiving={"image": "save"}))
+            for days in (0, -1, True, "7", 1.5, 3651):
+                with self.subTest(days=days), self.assertRaisesRegex(ValueError, "retention"):
+                    service.configure(dict(old, retention_days=days))
+
+    def test_migrates_verified_legacy_staging_and_applies_new_retention_on_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = TransferService(directory)
+            now = time.time()
+            incoming = service.root / "incoming"
+            for identifier, days_old in ((1, 5), (2, 1), (3, 1)):
+                folder = incoming / f"{identifier:08x}"
+                bundle = folder / "bundle.zip"
+                build_bundle(bundle, {"text/plain": b"Hello"})
+                unpack_bundle(bundle, folder / "content")
+                received_at = now - days_old * SECONDS_PER_DAY
+                os.utime(folder / "content" / "manifest.json", (received_at, received_at))
+            # A new-style receive can crash after extraction and before writing its receipt.
+            (incoming / "00000003" / "pending").touch()
+            (incoming / "00000004").mkdir()
+            service._restore_incoming()
+            self.assertEqual(set(service.items), {1, 2})
+            self.assertAlmostEqual(service.items[1]["received_at"], now - 5 * SECONDS_PER_DAY, delta=.001)
+            self.assertTrue(service.items[1]["manual_acceptance"])
+            self.assertFalse((incoming / "00000003").exists())
+            self.assertFalse((incoming / "00000004").exists())
+            service.configure(dict(service.settings, retention_days=3))
+            self.assertEqual(set(service.items), {2})
+            self.assertFalse((incoming / "00000001").exists())
+            self.assertTrue((incoming / "00000002").exists())
+
+    def test_expiry_retries_a_failed_deletion_on_later_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = TransferService(directory)
+            folder = service.root / "incoming" / "00000001"
+            bundle = folder / "bundle.zip"
+            build_bundle(bundle, {"text/plain": b"Hello"})
+            unpack_bundle(bundle, folder / "content")
+            service._restore_incoming()
+            cutoff = service.next_retention_check
+            with patch("kms_companion.clipboard_service.time.time", return_value=cutoff), \
+                    patch("kms_companion.clipboard_service.shutil.rmtree", side_effect=PermissionError), \
+                    self.assertLogs("kms_companion.clipboard_service", logging.WARNING):
+                self.assertEqual(len(service.status(clean=True)["items"]), 1)
+            self.assertTrue(folder.exists())
+            with patch("kms_companion.clipboard_service.time.time", return_value=cutoff + 61):
+                self.assertFalse(service.status(clean=True)["items"])
+            self.assertFalse(folder.exists())
 
     def test_type_comes_from_formats_with_file_then_image_precedence(self):
         for formats, roots, expected in (({"text/plain": "a"}, [], "text"),

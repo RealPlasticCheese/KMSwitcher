@@ -228,7 +228,7 @@ class UiTests(unittest.TestCase):
                 while window.pending and time.monotonic() < end:
                     app.processEvents(); time.sleep(.01)
                 publish.assert_called_once()
-                self.assertIn(("clipboard-content", dict(id=52)), calls)
+                self.assertIn(("clipboard-content", dict(id=52, automatic=True)), calls)
             state["items"].append(dict(id=53, direction="receive", slot=1, state="Saved",
                                        kind="files", saved_path="saved.zip", prepared=True))
             window.timer.stop(); window.clipboard_state = state

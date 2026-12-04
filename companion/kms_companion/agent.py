@@ -173,7 +173,10 @@ class Agent:
                 raise
             return dict(pointer_parking=self.pointer_parking)
         if command == "clipboard-status":
-            return self.clipboard.status(ui=bool(args.get("ui")))
+            page = args.get("page", 0)
+            if type(page) is not int or page < 0:
+                raise ValueError("Invalid clipboard transfers page")
+            return self.clipboard.status(ui=bool(args.get("ui")), clean=args.get("clean") is True, page=page)
         if command == "clipboard-settings":
             return self.clipboard.configure(args["settings"])
         if command == "clipboard-auto-disable":
@@ -191,7 +194,7 @@ class Agent:
         if command == "clipboard-inspect":
             return self.clipboard.inspect(args["id"])
         if command == "clipboard-content":
-            return self.clipboard.content(args["id"])
+            return self.clipboard.content(args["id"], automatic=args.get("automatic") is True)
         if command == "clipboard-applied":
             return self.clipboard.applied(args["id"])
         if command == "clipboard-save":

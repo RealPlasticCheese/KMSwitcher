@@ -6,8 +6,8 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QFormLayout, QHBoxLayout,
                                QScrollArea, QSpinBox, QWidget)
 from PySide6.QtCore import Qt
 
-from .clipboard_preferences import (AUTOMATIC_MODES, CONTENT_LABELS, DEFAULT_RECEIVING,
-                                    RECEIVE_LABELS, automatic_modes)
+from .clipboard_preferences import (AUTOMATIC_MODES, CONTENT_LABELS, DEFAULT_RECEIVING, DEFAULT_RETENTION_DAYS,
+                                    MAX_RETENTION_DAYS, RECEIVE_LABELS, automatic_modes)
 from .clipboard_protocol import MODES, MODE_LABELS
 from kms_transport import PROFILES, PROFILE_LABELS
 
@@ -33,10 +33,15 @@ class ClipboardSettings(QWidget):
             self.speed.addItem(label, value)
         self.maximum = QSpinBox()
         self.maximum.setRange(1, 2048); self.maximum.setSuffix(" MB"); self.maximum.setValue(256)
+        self.retention_days = QSpinBox()
+        self.retention_days.setRange(1, MAX_RETENTION_DAYS)
+        self.retention_days.setSuffix(" days")
+        self.retention_days.setToolTip("Expired items are removed the next time clipboard transfers are used.")
         form.addRow("Computer name", self.name)
         form.addRow("Transfer via", self.mode)
         form.addRow("Dongle speed", self.speed)
         form.addRow("Maximum item size", self.maximum)
+        form.addRow("Keep received items for", self.retention_days)
         types = QGridLayout()
         types.addWidget(QLabel("When receiving"), 0, 1)
         types.addWidget(QLabel("Send automatically"), 0, 2)
@@ -104,6 +109,7 @@ class ClipboardSettings(QWidget):
         for combo in (self.mode, self.speed, *self.automatic.values(), *self.receiving.values()):
             combo.currentIndexChanged.connect(self.mark_dirty)
         self.maximum.valueChanged.connect(self.mark_dirty)
+        self.retention_days.valueChanged.connect(self.mark_dirty)
         self.load(dict(mode="network-preferred", speed="conservative", name=socket.gethostname(), max_mb=256))
         self.loaded = False
 
@@ -116,6 +122,7 @@ class ClipboardSettings(QWidget):
         self.mode.setCurrentIndex(self.mode.findData(settings["mode"]))
         self.speed.setCurrentIndex(self.speed.findData(settings.get("speed", "conservative")))
         self.maximum.setValue(settings["max_mb"])
+        self.retention_days.setValue(settings.get("retention_days", DEFAULT_RETENTION_DAYS))
         for kind, mode in automatic_modes(settings).items():
             combo = self.automatic[kind]
             combo.setCurrentIndex(combo.findData(mode))
@@ -198,7 +205,7 @@ class ClipboardSettings(QWidget):
 
     def values(self):
         return dict(name=self.name.text().strip(), mode=self.mode.currentData(), speed=self.speed.currentData(),
-                    max_mb=self.maximum.value(), save_folder=self.folder.text().strip(),
+                    max_mb=self.maximum.value(), retention_days=self.retention_days.value(), save_folder=self.folder.text().strip(),
                     automatic_send={kind: combo.currentData() for kind, combo in self.automatic.items()},
                     automatic_targets=dict(self.selected_computers),
                     arrival_popups={kind: popup.isChecked() for kind, popup in self.arrival_popups.items()},

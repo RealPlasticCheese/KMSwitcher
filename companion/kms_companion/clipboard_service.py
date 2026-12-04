@@ -2,9 +2,12 @@
 from dataclasses import dataclass, replace
 from contextlib import suppress
 import hmac
+from itertools import islice
 import json
+import logging
 from pathlib import Path
 import queue
+import re
 import secrets
 import shutil
 import socket
@@ -14,13 +17,15 @@ import time
 import zipfile
 from kms_transport import PROFILES, send_stream
 from .clipboard_transport import ClipboardDestination
-from .clipboard_content import FORMAT_EXTENSIONS, build_bundle, file_digest, unpack_bundle, save_files, save_content
+from .clipboard_content import (FORMAT_EXTENSIONS, build_bundle, file_digest, load_staged_manifest, unpack_bundle,
+                                save_files, save_content)
 from .clipboard_preferences import CONTENT_LABELS, content_type, receiving_settings, sending_settings
 from .clipboard_protocol import (Advertisement, DATA_BYTES, Kind, LAN_HEADER, MODES, Packet, QUERY_MACHINE_ID,
                                  SecureRecords, local_addresses, network_key, receive_exact, transports)
 
-MAX_PENDING = 8
+MAX_ACTIVE_RECEIVES = 8
 RECEIVE_TTL = 600
+SECONDS_PER_DAY = 86400
 RADIO_WINDOW = 4
 RADIO_REPLY_TIMEOUT = .8
 RADIO_MAX_BACKOFF = 2
@@ -30,6 +35,8 @@ RADIO_RECEIVE_BURST = 4
 RADIO_RECEIVE_BUDGET = .002
 RADIO_CREDIT_BUDGET = .012
 INCOMING_BUFFER_BYTES = 64 * 1024
+TRANSFER_PAGE_SIZE = 100
+LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -82,6 +89,7 @@ class TransferService:
         self.peers = {}
         self.incoming = {}
         self.items = {}
+        self.next_retention_check = float("inf")
         self.slot = self.session = self.port = 0
         self.token = secrets.token_bytes(32)
         self.ui_seen = 0
@@ -121,12 +129,14 @@ class TransferService:
     def configure(self, settings):
         settings = self.validate_settings(settings)
         discarded = None
-        with self.automatic_lock:
+        with self.lock, self.automatic_lock:
             self._save_settings(settings, self.automatic_transfers_disabled)
             if any(settings[key] != self.settings[key] for key in ("automatic_send", "automatic_targets", "mode")):
                 self.automatic_generation += 1
                 discarded, self.pending_copy = self.pending_copy, None
             self.settings = settings
+            self.next_retention_check = 0
+            self._expire_retained()
         if discarded:
             shutil.rmtree(discarded.capture.parent, ignore_errors=True)
         self.next_scan = 0
@@ -160,13 +170,64 @@ class TransferService:
             temp = identity.with_suffix(".tmp")
             temp.write_bytes(self.machine_id)
             temp.replace(identity)
-        for folder in ("outgoing", "incoming"):
-            path = self.root / folder
-            shutil.rmtree(path)
-            path.mkdir()
+        outgoing = self.root / "outgoing"
+        shutil.rmtree(outgoing)
+        outgoing.mkdir()
+        self._restore_incoming()
         for name, fn in (("receive", self._receive_loop), ("send", self._send_loop), ("network", self._listen)):
             thread = threading.Thread(target=fn, daemon=True, name="kms-clipboard-" + name)
             self.threads.append(thread); thread.start()
+
+    def _restore_incoming(self):
+        restored = []
+        for directory in (self.root / "incoming").iterdir():
+            if directory.is_symlink() or not directory.is_dir() or not re.fullmatch(r"[0-9a-f]{8}", directory.name):
+                continue
+            content = directory / "content"
+            try:
+                receipt = directory / "receipt.json"
+                if not (content / "manifest.json").is_file() or ((directory / "pending").exists() and not receipt.is_file()):
+                    shutil.rmtree(directory)
+                    continue
+                manifest = load_staged_manifest(content)
+                if receipt.exists():
+                    metadata = json.loads(receipt.read_text(encoding="utf-8"))
+                else:
+                    metadata = dict(received_at=(content / "manifest.json").stat().st_mtime)
+                received_at = metadata["received_at"]
+                if type(received_at) not in (float, int) or not 0 <= received_at <= time.time() + SECONDS_PER_DAY:
+                    raise ValueError("Invalid clipboard receipt time")
+                identifier = int(directory.name, 16)
+                key = (0, 0, identifier)  # Restored content cannot resume a previous transport session.
+                size = (directory / "bundle.zip").stat().st_size
+                received = dict(id=identifier, key=key, directory=directory, size=size, received_at=received_at,
+                                manifest=manifest, name=metadata.get("name", ""), source=metadata.get("source", "?"),
+                                transport=metadata.get("transport", ""), manual_acceptance=True,
+                                published=metadata.get("published") is True and bool(manifest["roots"]),
+                                saved_path=metadata.get("saved_path", ""), restored=True)
+                if metadata.get("outcome") == "Saved":
+                    received.update(applied=True, outcome="Saved")
+                restored.append(received)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                LOG.warning("Could not restore received clipboard item %s: %s", directory.name, error)
+        for received in sorted(restored, key=lambda item: item["received_at"]):
+            self.incoming[received["key"]] = received
+            self._track_retention(received)
+            self._show_received(received)
+
+    @staticmethod
+    def _write_receipt(directory, metadata):
+        temp = directory / "receipt.tmp"
+        temp.write_text(json.dumps(metadata), encoding="utf-8")
+        temp.replace(directory / "receipt.json")
+
+    def _update_receipt(self, incoming):
+        if "received_at" in incoming:
+            keys = ("received_at", "name", "source", "transport", "published", "saved_path", "outcome")
+            try:
+                self._write_receipt(incoming["directory"], {key: incoming[key] for key in keys if key in incoming})
+            except OSError:
+                LOG.warning("Could not update clipboard receipt %08x", incoming["id"], exc_info=True)
 
     def close(self):
         self.stop.set()
@@ -401,19 +462,20 @@ class TransferService:
             if item.get("started"):
                 item["elapsed"] = max(.001, time.monotonic() - item["started"])
                 item["bytes_per_second"] = item.get("progress", 0) / item["elapsed"]
-            self._trim_history()
+            if not item.get("available") and values.get("state") in ("Complete", "Failed", "Cancelled", "Expired"):
+                self._trim_history()
 
     def _trim_history(self):
-        # Accepted text/images must not eventually require a tray visit to free slots.
-        for identifier, item in list(self.items.items()):
-            if len(self.items) < 32:
-                break
-            if not item.get("prepared") and item.get("state") in ("Complete", "On clipboard", "Saved", "Failed", "Cancelled", "Expired"):
-                self.items.pop(identifier, None)
+        history = [identifier for identifier, item in self.items.items()
+                   if not item.get("available") and item.get("state") in ("Complete", "Failed", "Cancelled", "Expired")]
+        for identifier in history[:-32]:
+            self.items.pop(identifier)
 
-    def status(self, ui=False):
+    def status(self, ui=False, clean=False, page=None):
         if ui:
             self.ui_seen = time.monotonic()
+        if clean:
+            self._expire_retained()
         now = time.monotonic()
         peers = []
         # During a dock swap the same computer may briefly appear at both slots.
@@ -426,12 +488,34 @@ class TransferService:
             peers.append(dict(slot=slot, session=session, name=advert.name, mode=advert.mode, machine_id=advert.machine_id.hex(),
                               available=available, paths=paths, reason="Ready" if available else
                               "No permitted transport available" if not paths else "Companion unavailable or locked"))
+        retention_seconds = self.settings["retention_days"] * SECONDS_PER_DAY
         with self.status_lock:
-            items = [dict(i) for i in self.items.values()]
+            history = self.items.values()
+            if page is None:
+                items = self._status_items(history, retention_seconds)
+                paging = {}
+            else:
+                last_page = max(0, (len(history) - 1) // TRANSFER_PAGE_SIZE)
+                page = min(page, last_page)
+                start = page * TRANSFER_PAGE_SIZE
+                recent = list(islice(reversed(history), TRANSFER_PAGE_SIZE))
+                items = self._status_items(reversed(recent), retention_seconds)
+                paging = dict(transfer_page=page, transfer_last_page=last_page, transfer_count=len(history))
+                if page:
+                    transfers = list(islice(reversed(history), start, start + TRANSFER_PAGE_SIZE))
+                    paging["transfer_items"] = self._status_items(reversed(transfers), retention_seconds)
         return dict(settings=dict(self.settings), peers=peers, items=items, supported=bool(self.slot),
                     automatic_transfers_disabled=self.automatic_transfers_disabled,
                     ready_session=self.session if self.ready() else 0,
-                    network_error=self.network_error, stream=dict(self.stream_state))
+                    network_error=self.network_error, stream=dict(self.stream_state), **paging)
+
+    @staticmethod
+    def _status_items(history, retention_seconds):
+        items = [dict(item) for item in history]
+        for item in items:
+            if "received_at" in item:
+                item["expires_at"] = item["received_at"] + retention_seconds
+        return items
 
     def _validated_capture(self, capture):
         capture = Path(capture).resolve()
@@ -442,6 +526,7 @@ class TransferService:
 
     def send(self, slot, capture):
         with self.lock:
+            self._expire_retained()
             capture = self._validated_capture(capture)
             try:
                 return self._enqueue_send(slot, capture)
@@ -467,15 +552,15 @@ class TransferService:
 
     def _prepare_send(self, slot, session, name, own_session, automatic=False):
         with self.status_lock:
-            self._trim_history()
-            if len(self.items) >= 32:
-                raise ValueError("Dismiss older clipboard transfers before sending more")
             identifier = secrets.randbits(32) or 1
+            while identifier in self.items:
+                identifier = secrets.randbits(32) or 1
             self._item(identifier, direction="send", slot=slot, name=name, state="Preparing", progress=0,
                        source_session=own_session, peer_session=session, automatic=automatic)
         return identifier
 
     def send_automatic(self, capture, source_session):
+        self._expire_retained()
         capture = self._validated_capture(capture)
         discarded = None
         accepted = False
@@ -487,7 +572,7 @@ class TransferService:
                 if self.automatic_transfers_disabled or mode == "off" or source_session != self.session or not self.ready():
                     return {"queued": False}
                 targets = {}
-                for peer in self.status()["peers"]:
+                for peer in self.status(page=0)["peers"]:
                     identifier = peer["machine_id"]
                     if peer["available"] and identifier and (mode == "all" or identifier in self.settings["automatic_targets"]):
                         targets[identifier] = (peer["slot"], peer["session"], bytes.fromhex(identifier))
@@ -532,7 +617,7 @@ class TransferService:
         with self.lock:
             incoming = next((v for v in self.incoming.values() if v["id"] == identifier), None)
             if incoming and incoming.get("published") and not release:
-                raise ValueError("Files prepared for paste remain available until the companion restarts")
+                raise ValueError("Use Remove staged files to release files prepared for paste")
             if incoming:
                 self._close_incoming(incoming)
                 shutil.rmtree(incoming["directory"], ignore_errors=True)
@@ -608,23 +693,29 @@ class TransferService:
                 self.items.pop(identifier, None)
                 self.cancelled.discard(identifier)
 
-    def content(self, identifier, publish=True):
+    def content(self, identifier, publish=True, automatic=False):
         with self.lock:
+            self._expire_retained()
             incoming = next((v for v in self.incoming.values() if v["id"] == identifier and v.get("manifest")), None)
-            if not incoming or not incoming.get("retained", True):
+            if not incoming:
                 raise ValueError("Received clipboard item is not ready")
-            if not self.ready() or incoming["session"] != self.session:
+            if automatic and (self.automatic_transfers_disabled or incoming.get("manual_acceptance") or
+                              incoming.get("session") != self.session):
+                return {}
+            if not self.ready():
                 raise ValueError("Unlock the desktop before accepting clipboard content")
             manifest = incoming["manifest"]
             if publish and manifest["kind"] == "files":
                 incoming["published"] = True
                 self._item(identifier, prepared=True)
+                self._update_receipt(incoming)
             return dict(directory=str(incoming["directory"] / "content"), manifest=manifest, limit=self.limit)
 
     def inspect(self, identifier):
         with self.lock:
+            self._expire_retained()
             incoming = next((v for v in self.incoming.values()
-                             if v["id"] == identifier and v.get("manifest") and v.get("retained", True)), None)
+                             if v["id"] == identifier and v.get("manifest") and (v["directory"] / "content").is_dir()), None)
             if incoming:
                 content = self.content(identifier, publish=False)
                 directory = Path(content["directory"])
@@ -651,14 +742,19 @@ class TransferService:
         with self.lock:
             if automatic and self.automatic_transfers_disabled:
                 return {}
-            content = self.content(identifier, publish=False)
+            content = self.content(identifier, publish=False, automatic=automatic)
+            if not content:
+                return {}
             if content["manifest"]["roots"]:
                 path = save_files(content["directory"], content["manifest"], parent, f"KMSwitcher-{identifier:08x}")
             else:
                 path = save_content(content["directory"], content["manifest"], parent)
             self._item(identifier, saved_path=path)
+            incoming = next(v for v in self.incoming.values() if v["id"] == identifier)
+            incoming["saved_path"] = path
             if automatic:
                 self._handled(identifier, "Saved")
+            self._update_receipt(incoming)
             return {"path": path}
 
     def _handled(self, identifier, outcome):
@@ -693,14 +789,56 @@ class TransferService:
             self.next_addresses = now + 5
         with self.lock:
             for key, incoming in list(self.incoming.items()):
-                if (not incoming.get("manifest") or incoming.get("applied") and not incoming.get("published")) and now - incoming["seen"] > RECEIVE_TTL:
+                if not incoming.get("manifest") and now - incoming["seen"] > RECEIVE_TTL:
                     with suppress(OSError):
                         self._close_incoming(incoming)
                     shutil.rmtree(incoming["directory"], ignore_errors=True)
                     self.incoming.pop(key)
-                    self._item(incoming["id"], available=False)
-                    if not incoming.get("applied"):
-                        self._item(incoming["id"], state="Expired")
+                    if incoming["id"] in self.cancelled:
+                        self.cancelled.discard(incoming["id"])
+                    else:
+                        self._item(incoming["id"], state="Expired", available=False)
+
+    def _track_retention(self, incoming):
+        expires = incoming["received_at"] + self.settings["retention_days"] * SECONDS_PER_DAY
+        self.next_retention_check = min(self.next_retention_check, expires)
+
+    def _expire_retained(self):
+        if time.time() < self.next_retention_check:
+            return
+        with self.lock:
+            now = time.time()
+            retention = self.settings["retention_days"] * SECONDS_PER_DAY
+            self.next_retention_check = float("inf")
+            for key, incoming in list(self.incoming.items()):
+                if "received_at" not in incoming:
+                    continue
+                expires = incoming["received_at"] + retention
+                if now < expires:
+                    self.next_retention_check = min(self.next_retention_check, expires)
+                    continue
+                try:
+                    shutil.rmtree(incoming["directory"])
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    LOG.warning("Could not expire clipboard item %08x", incoming["id"], exc_info=True)
+                    self.next_retention_check = min(self.next_retention_check, now + 60)
+                    continue
+                self.incoming.pop(key)
+                with self.status_lock:
+                    self.items.pop(incoming["id"], None)
+
+    def _show_received(self, incoming):
+        manifest = incoming["manifest"]
+        state = incoming.get("outcome", "On clipboard") if incoming.get("applied") else "Ready"
+        saved_path = {"saved_path": incoming["saved_path"]} if incoming.get("saved_path") else {}
+        self._item(incoming["id"], direction="receive", slot=incoming["source"], name=incoming["name"],
+                   state=state, size=incoming["size"], kind=manifest["kind"], content_type=content_type(manifest),
+                   manual_acceptance=incoming["manual_acceptance"], available=True, progress=incoming["size"],
+                   transport=incoming["transport"], detail="", prepared=incoming.get("published", False),
+                   created_at=incoming["received_at"], received_at=incoming["received_at"],
+                   restored=incoming.get("restored", False), **saved_path)
 
     def handle(self, p, transport):
         incoming = None
@@ -719,6 +857,8 @@ class TransferService:
                 raise ValueError("Missing clipboard transfer identifier")
             key = (p.source, p.source_session, p.transfer)
             with self.lock:
+                if p.kind == Kind.BEGIN:
+                    self._expire_retained()
                 incoming = self.incoming.get(key)
                 peer = self.peers.get(p.source)
                 now = time.monotonic()
@@ -760,24 +900,25 @@ class TransferService:
                         if (size, digest) != (incoming["size"], incoming["digest"]):
                             raise ValueError("Transfer identifier reused for different content")
                     else:
-                        # Keep accepted content saveable, evicting this bounded cache first.
-                        pending = [i for i in self.incoming.values() if i.get("retained", True)]
-                        for cached in list(pending):
-                            if len(pending) < MAX_PENDING and sum(i["size"] for i in pending) + size <= 2 * self.limit:
-                                break
-                            if cached.get("applied") and not cached.get("published"):
-                                shutil.rmtree(cached["directory"], ignore_errors=True)
-                                cached["retained"] = False
-                                pending.remove(cached)
-                                self._item(cached["id"], available=False)
-                        if len(pending) >= MAX_PENDING or sum(i["size"] for i in pending) + size > 2 * self.limit:
+                        if sum(not i.get("manifest") for i in self.incoming.values()) >= MAX_ACTIVE_RECEIVES:
+                            raise ValueError("Too many unfinished transfers on the receiving computer")
+                        if sum(i["size"] for i in self.incoming.values()) + size > 2 * self.limit:
                             raise ValueError("Dismiss incoming items to free clipboard storage")
-                        identifier = secrets.randbits(32) or 1
-                        directory = self.root / "incoming" / f"{identifier:08x}"
-                        directory.mkdir()
+                        with self.status_lock:
+                            while True:
+                                identifier = secrets.randbits(32) or 1
+                                directory = self.root / "incoming" / f"{identifier:08x}"
+                                if identifier not in self.items and not directory.exists():
+                                    break
+                            directory.mkdir()
                         incoming = dict(key=key, id=identifier, directory=directory, size=size, digest=digest,
                                         offset=0, seen=time.monotonic(), source=p.source, session=p.target_session)
-                        (directory / "bundle.zip").touch()
+                        try:
+                            (directory / "pending").touch()
+                            (directory / "bundle.zip").touch()
+                        except OSError:
+                            shutil.rmtree(directory, ignore_errors=True)
+                            raise
                         self.incoming[key] = incoming
                 elif not incoming:
                     raise ValueError("Begin the clipboard transfer first")
@@ -809,19 +950,30 @@ class TransferService:
                     if not self.ready() or incoming["session"] != self.session:
                         shutil.rmtree(content)
                         raise ValueError("Destination session changed while validating the clipboard")
-                    incoming["manifest"] = manifest
+                    metadata = dict(received_at=time.time(), name=peer[1].name, source=p.source, transport=transport)
+                    try:
+                        self._write_receipt(incoming["directory"], metadata)
+                    except OSError:
+                        shutil.rmtree(content)
+                        raise
+                    with suppress(OSError):
+                        (incoming["directory"] / "pending").unlink()
+                    incoming.update(metadata, manifest=manifest)
                     incoming["manual_acceptance"] = self.automatic_transfers_disabled
+                    self._track_retention(incoming)
+                    with self.status_lock:
+                        item = self.items.pop(incoming["id"], None)
+                        if item is not None:
+                            self.items[incoming["id"]] = item
                 elif p.kind not in (Kind.BEGIN, Kind.DATA, Kind.END):
                     raise ValueError("Unexpected clipboard operation")
                 # A successful retry must replace an earlier packet's failure state.
-                manifest = incoming.get("manifest")
-                state = incoming.get("outcome", "On clipboard") if incoming.get("applied") else "Ready" if manifest else "Receiving"
-                self._item(incoming["id"], direction="receive", slot=p.source, name=peer[1].name,
-                           state=state, size=incoming["size"], kind=manifest["kind"] if manifest else None,
-                           content_type=content_type(manifest) if manifest else None,
-                           manual_acceptance=incoming.get("manual_acceptance", False),
-                           available=bool(manifest and incoming.get("retained", True)),
-                           progress=incoming["offset"], transport=transport, detail="")
+                if incoming.get("manifest"):
+                    self._show_received(incoming)
+                else:
+                    self._item(incoming["id"], direction="receive", slot=p.source, name=peer[1].name,
+                               state="Receiving", size=incoming["size"], progress=incoming["offset"],
+                               transport=transport, detail="")
                 return p.reply(Kind.ACK, offset=incoming["offset"])
         except (OSError, ValueError, KeyError, TypeError, struct.error, zipfile.BadZipFile, RuntimeError) as error:
             with self.lock:
