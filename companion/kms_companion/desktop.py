@@ -1,6 +1,7 @@
 """Platform boundary: coordinates, monitor discovery, readiness and pointer placement."""
 import ctypes
 import ctypes.util
+from enum import Enum
 import os
 from pathlib import Path
 import re
@@ -8,6 +9,18 @@ import subprocess
 import sys
 import time
 from .geometry import Rect
+
+
+ERROR_ACCESS_DENIED = 5
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_QUERY = 0x0008
+TOKEN_ELEVATION = 20
+
+
+class ArrivalOutcome(Enum):
+    PLACED = "Pointer arrival confirmed"
+    UNPLACED = "Arrival confirmed with the cursor in place (Windows denied placement)"
+    REJECTED = "Pointer arrival unconfirmed; source retained"
 
 
 class UnsupportedDesktop(RuntimeError):
@@ -87,6 +100,17 @@ class WindowsDesktop:
         self.user.SetProcessDpiAwarenessContext(w.HANDLE(-4))
         self.user.GetCursorPos.argtypes = [ctypes.POINTER(w.POINT)]
         self.user.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        self.user.GetForegroundWindow.restype = w.HWND
+        self.user.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+        self.user.GetWindowThreadProcessId.restype = w.DWORD
+        self.kernel = ctypes.WinDLL("kernel32")
+        self.kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+        self.kernel.OpenProcess.restype = w.HANDLE
+        self.kernel.CloseHandle.argtypes = [w.HANDLE]
+        self.advapi = ctypes.WinDLL("advapi32")
+        self.advapi.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+        self.advapi.GetTokenInformation.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD,
+                                                    ctypes.POINTER(w.DWORD)]
         self.user.OpenInputDesktop.argtypes = [w.DWORD, w.BOOL, w.DWORD]
         self.user.OpenInputDesktop.restype = w.HANDLE
         self.user.CloseDesktop.argtypes = [w.HANDLE]
@@ -114,9 +138,52 @@ class WindowsDesktop:
         return point.x, point.y
 
     def place(self, x, y):
-        if not self.ready() or not self.user.SetCursorPos(x, y):
+        return self._place(x, y, allow_unplaced=False) is ArrivalOutcome.PLACED
+
+    def place_arrival(self, x, y):
+        return self._place(x, y, allow_unplaced=True)
+
+    def _place(self, x, y, *, allow_unplaced):
+        if not self.ready():
+            return ArrivalOutcome.REJECTED
+        ctypes.set_last_error(0)
+        if self.user.SetCursorPos(x, y):
+            return ArrivalOutcome.PLACED if self.pointer() == (x, y) else ArrivalOutcome.REJECTED
+        error = ctypes.get_last_error()
+        if allow_unplaced and error in (0, ERROR_ACCESS_DENIED):
+            elevated = self._foreground_elevation()
+            # A work PC may launch the elevated window under another account,
+            # which can make its token unreadable to the companion.
+            if (elevated is True or (elevated is None and error == ERROR_ACCESS_DENIED)) and self.ready():
+                return ArrivalOutcome.UNPLACED
+        return ArrivalOutcome.REJECTED
+
+    def _foreground_elevation(self) -> bool | None:
+        window = self.user.GetForegroundWindow()
+        pid = self.w.DWORD()
+        if not window or not self.user.GetWindowThreadProcessId(window, ctypes.byref(pid)):
             return False
-        return self.pointer() == (x, y)
+        elevated = self._process_elevation(pid.value)
+        return elevated if self.user.GetForegroundWindow() == window else False
+
+    def _process_elevation(self, pid) -> bool | None:
+        process = self.kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not process:
+            return None
+        try:
+            token = self.w.HANDLE()
+            if not self.advapi.OpenProcessToken(process, TOKEN_QUERY, ctypes.byref(token)):
+                return None
+            try:
+                elevated, size = self.w.DWORD(), self.w.DWORD()
+                if not self.advapi.GetTokenInformation(token, TOKEN_ELEVATION, ctypes.byref(elevated),
+                                                      ctypes.sizeof(elevated), ctypes.byref(size)):
+                    return None
+                return bool(elevated.value)
+            finally:
+                self.kernel.CloseHandle(token)
+        finally:
+            self.kernel.CloseHandle(process)
 
     def ready(self):
         desk = self.user.OpenInputDesktop(0, False, 1)

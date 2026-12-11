@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from kms_companion.geometry import Rect, crossing, normalize, parking_position
 from kms_companion.protocol import Message, Op, encode_config, decode_config, default_config, words
 from kms_companion.agent import Agent
+from kms_companion.desktop import ArrivalOutcome
 from kms_companion.transport import DeviceError, RejectedCommand, Receiver
 
 
@@ -263,6 +264,28 @@ class AgentTests(unittest.TestCase):
         self.agent.receiver.s.update(event=123, event_x=2, event_y=50, event_geometry=self.agent.geometry_version)
         self.agent.step()
         self.assertEqual(self.agent.receiver.commands[-1], (Op.READY, words(123, 1)))
+    def test_arrival_without_repositioning_acknowledges_the_controller(self):
+        self.agent.desktop.place_arrival = Mock(return_value=ArrivalOutcome.UNPLACED)
+        self.agent.receiver.s.update(event=123, event_x=2, event_y=50, event_geometry=self.agent.geometry_version)
+        self.agent.step()
+        self.agent.desktop.place_arrival.assert_called_once_with(2, 50)
+        self.assertEqual(self.agent.desktop.moves, [])
+        self.assertEqual(self.agent.receiver.commands[-1], (Op.READY, words(123, 0)))
+        self.assertEqual(self.agent.status()["last_handoff"], ArrivalOutcome.UNPLACED.value)
+
+    def test_arrival_fallback_still_requires_current_geometry_and_ready_desktop(self):
+        desktop = self.agent.desktop
+        desktop.place_arrival = Mock(return_value=ArrivalOutcome.UNPLACED)
+        self.agent.receiver.s.update(event=123, event_geometry=0)
+        self.agent.step()
+        self.assertEqual(self.agent.receiver.commands[-1], (Op.READY, words(123, 1)))
+
+        desktop.is_ready = False
+        self.agent.receiver.s.update(event=124, event_geometry=self.agent.geometry_version)
+        self.agent.step()
+        self.assertEqual(self.agent.receiver.commands[-1], (Op.READY, words(124, 1)))
+        desktop.place_arrival.assert_not_called()
+
     def test_held_keys_disabled_inactive_and_locked_never_switch(self):
         for state in ({"held": True}, {"active": False}):
             self.agent.receiver.s.update(state); self.push(12); self.push(13)
