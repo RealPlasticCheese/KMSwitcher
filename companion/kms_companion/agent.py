@@ -10,7 +10,7 @@ import struct
 import subprocess
 import threading
 import time
-from .desktop import create_desktop, UnsupportedDesktop
+from .desktop import ArrivalOutcome, UnsupportedDesktop, create_desktop
 from .geometry import normalize, crossing, parking_position, POINTER_PARKING_MODES
 from .protocol import Op, words
 from .transport import Receiver, DeviceError, RejectedCommand
@@ -347,11 +347,16 @@ class Agent:
                 capture(False)
             self.parking_request = None
             self.last_event = s["event"]
-            ready = False
+            arrival = ArrivalOutcome.REJECTED
             if self.enabled and geometry_current and s["event_geometry"] == self.geometry_version and self.desktop.ready():
-                ready = self.desktop.place(s["event_x"] + self.origin[0], s["event_y"] + self.origin[1])
-            self.receiver.request(Op.READY, words(s["event"], 0 if ready else 1), timeout=.25)
-            self.update(last_handoff="Pointer arrival confirmed" if ready else "Pointer arrival unconfirmed; source retained")
+                x, y = s["event_x"] + self.origin[0], s["event_y"] + self.origin[1]
+                place_arrival = getattr(self.desktop, "place_arrival", None)
+                if place_arrival is not None:
+                    arrival = place_arrival(x, y)
+                elif self.desktop.place(x, y):
+                    arrival = ArrivalOutcome.PLACED
+            self.receiver.request(Op.READY, words(s["event"], int(arrival is ArrivalOutcome.REJECTED)), timeout=.25)
+            self.update(last_handoff=arrival.value)
             self.cooldown, self.edge = now + .5, None
             # Background peer discovery can block on a radio round trip. Finish
             # the arrival before starting that work or another heartbeat.

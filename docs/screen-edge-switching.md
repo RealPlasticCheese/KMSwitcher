@@ -261,6 +261,25 @@ future absolute-pointer backend. Geometry, station placement and routing are
 independent of the desktop backend so adding it will not require replacing the
 saved layout or assigning computers permanent slot numbers.
 
+### Switching into administrator windows on Windows
+
+When a window running as administrator has focus, Windows can block the
+standard-user companion from moving the cursor. This can happen even on an
+unlocked desktop, for example when an administrator Command Prompt has focus.
+
+KMSwitcher still switches the USB keyboard and mouse when the move fails and
+the companion confirms the foreground window is elevated. If the companion
+cannot read the foreground window's elevation status, for example when the
+window runs under a separate administrator account, Windows must report an
+explicit access denial for the fallback to apply. The pointer resumes from its
+existing position on the destination PC. The fallback requires a ready desktop
+and current screen geometry. Lock screens and secure desktops,
+including UAC prompts shown on the secure desktop, remain unavailable for
+automatic switching.
+
+Run Companion with your normal user account. This fallback is part of the
+destination Windows Companion and works with existing compatible firmware.
+
 ## Protocol and failure handling
 
 The separate vendor HID collection is usage page `ff00`, usage `0002` on the
@@ -302,8 +321,10 @@ manually selectable. The target must have a fresh, ready, enabled companion and
 no explicit sleeping, hibernating or shutdown power state.
 
 The S3 repeatedly prepares the destination for up to 300ms. The target companion
-verifies its geometry version, positions the pointer and acknowledges before
-selection. Missing or declined acknowledgements can cause another awake target
+verifies its geometry version and attempts to place the pointer. It acknowledges
+before selection when it confirms either placement or the
+[Windows administrator-window fallback](#switching-into-administrator-windows-on-windows).
+Missing or declined acknowledgements can cause another awake target
 to be prepared; they never cause an unconfirmed switch or an automatic wake.
 Power, readiness, session, topology, configuration and geometry changes invalidate
 queued handoffs. A sleep/wake cycle cannot make an old READY valid again.
@@ -320,8 +341,8 @@ exclusion** disables crossings within the specified distance of a monitor's
 corners; **0 px** allows crossings there too. These settings affect when a
 handoff starts, not how quickly mouse reports resume on the destination.
 
-The helper waits 5ms between status polls and confirms pointer placement before
-running background clipboard discovery. USB commands and route selection wake
+The helper waits 5ms between status polls and handles arrival confirmation
+before running background clipboard discovery. USB commands and route selection wake
 the firmware owner immediately. For up to 80ms after selection, release,
 activation and queued input take priority over management replies, including the
 arrival confirmation reply. The priority ends as soon as those input queues are
